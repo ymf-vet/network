@@ -1,0 +1,121 @@
+# AI-Wireguard · WireGuard Relay Kit
+
+**Version 0.1** · Open source (MIT license, see [LICENSE](LICENSE)).
+[中文文档](README.md)
+
+**A WireGuard relay in a single bash file. No Web UI, no database, no daemon.**
+**Config is the data; the kernel is the index.**
+
+Hardening, rate limiting, watchdog, and health check all live in `wg_relay.sh` —
+it depends on no external config or runtime. Copy this folder to any Debian/Ubuntu
+machine, run `repair`, and you have a service.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `wg_relay.sh` | All functionality, ~575 lines, idempotent |
+| `README.md` | Usage guide (Chinese) |
+| `README.en.md` | This file (English) |
+| `ROADMAP.md` | Evolution notes, design rationale, to-do list |
+| `LICENSE` | MIT license |
+
+## Status & Evolution
+
+**Version 0.1 (open source)** — feature complete, production-ready for a single
+machine. Open source software does not have to be perfect before release: ship
+what works, state the known limits honestly, and evolve from user feedback.
+
+Known limitations:
+- Only tested on Ubuntu 18.04 + legacy iptables. Debian 10+ (nft backend) and
+  RHEL-family systems are unverified; Alpine/BusyBox are incompatible (uses
+  process substitution, bash 4+, iproute2).
+- Not shellcheck-clean.
+- No reproducible test suite.
+- The default subnet is `10.9.0.0/24` (254 clients) — sized for a relay, not
+  for large-scale device management. See `ROADMAP.md` for the reasoning.
+
+Evolution has no preset version numbers or dates — compatibility, shellcheck,
+tests, and documentation improve in response to real usage. See `ROADMAP.md`
+for the to-do list and design rationale.
+
+**Quickest sanity check**: hand the script to someone who just installed Ubuntu,
+say "set up a VPN with this", and see if they get through. If they do, usability
+is proven; where they get stuck is what needs fixing next.
+
+## Deployment
+
+```bash
+scp wg_relay.sh root@<SERVER_IP>:/usr/local/bin/wg-relay
+ssh root@<SERVER_IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
+```
+
+Works on a fresh machine too — `repair` installs dependencies, generates keys,
+creates the config, starts the service, configures the firewall, and installs
+the watchdog.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `wg-relay check` | **Health check — first step in troubleshooting.** Verdicts on interface / firewall / peer sessions / resources |
+| `wg-relay repair` | Repair. Idempotent, safe to rerun; never touches keys or ports |
+| `wg-relay install` | Reinstall. **Rotates keys and port**, requires typing YES |
+| `wg-relay add NAME` | Add a client, auto-assign IP, print config and QR code |
+| `wg-relay rm NAME` | Remove a client |
+| `wg-relay list` | List all clients + online peers |
+| `wg-relay qr NAME` | Show a client's QR code |
+| `wg-relay status` | Raw output (`wg show` + iptables) when you want the details |
+| `wg-relay version` | Show version |
+| `wg-relay watchdog` | Reinstall/restart the watchdog |
+| `wg-relay menu` | Interactive menu |
+
+## What's Built In
+
+**Networking**
+- `ip_forward` + security baseline (syncookies, rp_filter, no redirects,
+  log_martians) written to `/etc/sysctl.d/`
+- `FORWARD` defaults to `DROP`; only established conntrack traffic and wg0
+  traffic pass — prevents the host becoming an open proxy
+- NAT masquerading
+- UDP port hashlimit of 20 packets/sec per IP — anti-flood for the tunnel
+
+**Watchdog (two layers)**
+- **L1 interface layer**: wg0 missing, address lost, or iptables rules flushed →
+  restart the interface and reconfigure
+- **L2 session layer**: peer handshake stalled for over 180 seconds → clear the
+  endpoint to force renegotiation
+  - This is the fix for "tunnel goes dead after the client's home IP changes".
+    The original watchdog only checked the interface and had no idea the
+    handshake had stopped
+  - Peers that never handshaked are left alone (`epoch=0` is skipped)
+  - Threshold is tunable via the `WG_STALL_SEC` environment variable
+
+**What self-healing never touches**: keys, port, client configs. Rerunning
+`repair` will not invalidate the config on your phone.
+
+## Troubleshooting Rule of Thumb
+
+**Don't trust the `latest handshake` wording — trust `check`'s verdict.**
+
+`wg show` saying "1 hour ago" looks like a fresh connection, but the session
+may be long dead. `wg-relay check` computes it for you:
+
+```
+[ OK ] 1 peer total: 0 active / 1 stalled / 0 never-connected
+  [WARN] bQYXrmk4auUo…  203.0.113.77:33739   handshake 3675s ago
+
+  A stalled peer usually means:
+    · the client's public IP changed (home dial-up / modem reconnect is the common case)
+    · the client is offline or a firewall is blocking UDP <your port>
+```
+
+Then act on the hint — have the client reconnect, or verify the endpoint address.
+
+## Other
+
+- `ROADMAP.md` — evolution notes and design rationale
+- `LICENSE` — MIT license (Copyright 2026 Mark-ymf)
+
+If you hit a problem, just run `wg-relay check` and paste its output — it is
+already a reproducible diagnostic report.

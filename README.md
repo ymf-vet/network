@@ -1,6 +1,6 @@
 # AI-Wireguard · WireGuard 中继标准包
 
-**版本 0.1** · 开源（MIT 许可，详见 [LICENSE](LICENSE)）
+**版本 0.1** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
 
 **一个 bash 文件的 WireGuard 中继。没有 Web UI，没有数据库，没有常驻进程。**
 **配置就是数据，内核就是索引。**
@@ -13,7 +13,8 @@
 | 文件 | 说明 |
 |---|---|
 | `wg_relay.sh` | 全部功能，约 575 行，幂等 |
-| `README.md` | 本文件（怎么用） |
+| `README.md` | 本文件（怎么用，中文） |
+| `README.en.md` | 英文说明 |
 | `ROADMAP.md` | 演进备忘、设计判断依据、待办清单 |
 | `LICENSE` | MIT 许可 |
 
@@ -27,7 +28,6 @@
   Alpine/BusyBox 不兼容（用了进程替换、bash 4+、iproute2）
 - 未过 shellcheck
 - 无可复现的测试用例
-- 只有中文文档
 
 演进不预设版本号或时间点——按使用反馈补兼容性、shellcheck、测试用例、英文摘要。
 具体待办与设计判断见 `ROADMAP.md`。
