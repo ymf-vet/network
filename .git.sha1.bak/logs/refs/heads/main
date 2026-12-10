@@ -1,0 +1,2 @@
+0000000000000000000000000000000000000000 bc35348616e7b76600a7e430372e5941264b356a Mark <mark22hkd@gmail.com> 1796869513 +0800	commit (initial): Release 0.1: open-source WireGuard relay under MIT
+bc35348616e7b76600a7e430372e5941264b356a f9d399eed40e85167dd29630b9ce0a459ec3c28d Mark <mark22hkd@gmail.com> 1796869910 +0800	commit: Use 10.9.0/24 subnet and drop fixed version roadmap

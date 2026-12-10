@@ -1,0 +1,19 @@
+# 密钥与凭据（绝不可进公开仓库）
+*privatekey
+*publickey
+*.ppk
+*.pem
+*.key
+.port
+
+# 备份包（含 /etc/wireguard 全部密钥）
+*.tar.gz
+*.tar
+*.zip
+
+# 系统/编辑器噪音
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+__pycache__/
