@@ -3,6 +3,10 @@
 **Version 0.1** · Open source (MIT license, see [LICENSE](LICENSE)).
 [中文文档](README.md)
 
+> **About the namespace**: This is infrastructure tooling for ymf-vet (a network
+> substrate), not part of the yumafen knowledge system. It is fully general-purpose
+> and usable by anyone. See "Why under ymf-vet?" below.
+
 **A WireGuard relay in a single bash file. No Web UI, no database, no daemon.**
 **Config is the data; the kernel is the index.**
 
@@ -111,6 +115,23 @@ may be long dead. `wg-relay check` computes it for you:
 ```
 
 Then act on the hint — have the client reconnect, or verify the endpoint address.
+
+## Why under ymf-vet?
+
+`ymf-vet` is the organization for projects related to yumafen — a veterinary
+knowledge-engineering system with 16 specialized document modules, case files,
+and an expert pack. This project is **not** part of that knowledge system.
+It is infrastructure behind it: a remote-access relay for development and
+collaboration.
+
+It is open-sourced for two reasons: first, it is fully general-purpose — anyone
+who needs a stable relay can use it, and it has nothing to do with veterinary
+medicine; second, it grew out of real operational incidents (a full disk, a
+home IP change that killed the tunnel, a watchdog that silently did nothing),
+and those are pitfalls worth helping others avoid.
+
+The organization name is just an ownership label, not a claim of functional
+relationship. **The tool is generic; it lives here because the project it serves lives here.**
 
 ## Other
 
