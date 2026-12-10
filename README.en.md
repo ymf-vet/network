@@ -1,7 +1,11 @@
 # AI-Wireguard · WireGuard Relay Kit
 
-**Version 0.1** · Open source (MIT license, see [LICENSE](LICENSE)).
+**Version 0.2** · Open source (MIT license, see [LICENSE](LICENSE)).
 [中文文档](README.md)
+
+What changed in 0.2: deployment now has two paths — the recommended one pulls
+the script directly on the server, with a local-relay fallback for the case
+where the local machine can reach GitHub but the server cannot. See "Deployment".
 
 > **About the namespace**: This is infrastructure tooling for ymf-vet (a network
 > substrate), not part of the yumafen knowledge system. It is fully general-purpose
@@ -32,7 +36,7 @@ wg-relay menu   interactive menu
 
 ## Status & Evolution
 
-**Version 0.1 (open source)** — feature complete, production-ready for a single
+**Version 0.2 (open source)** — feature complete, production-ready for a single
 machine. Open source software does not have to be perfect before release: ship
 what works, state the known limits honestly, and evolve from user feedback.
 
@@ -55,14 +59,47 @@ is proven; where they get stuck is what needs fixing next.
 
 ## Deployment
 
+The script only needs to live on the **server** — your local machine's OS is
+irrelevant, it never runs the script. There are two ways to get it there;
+**prefer the first**.
+
+**Option 1 (recommended): pull directly on the server**
+
+All you need is SSH access. The server fetches the script from GitHub itself —
+no local machine involved, nothing to download first:
+
+```bash
+ssh root@<SERVER_IP>
+curl -fsSL https://raw.githubusercontent.com/ymf-vet/network/main/wg_relay.sh -o /usr/local/bin/wg-relay
+chmod 755 /usr/local/bin/wg-relay
+wg-relay repair
+```
+
+Don't drop `-L` — it makes curl follow redirects; without it you may get an
+empty file on some networks. Save to a file first rather than `curl | bash`, so
+you can `head` it before running.
+
+**Option 2 (exception): local can reach GitHub, but the server can't**
+
+In some cases (common on mainland-China networks) your local machine can open
+GitHub but the server cannot pull. Then use the local machine as a relay:
+
+1. Open `https://raw.githubusercontent.com/ymf-vet/network/main/wg_relay.sh` in
+   your local browser and save as `wg_relay.sh` (or `curl -fsSL <that URL> -o
+   wg_relay.sh` if curl is available; Windows 7/XP have no built-in curl — use
+   the browser or PowerShell's `Invoke-WebRequest`).
+2. Copy it to the server:
 ```bash
 scp wg_relay.sh root@<SERVER_IP>:/usr/local/bin/wg-relay
+```
+3. Log in and run:
+```bash
 ssh root@<SERVER_IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 ```
 
-Works on a fresh machine too — `repair` installs dependencies, generates keys,
+Both paths end the same way — `repair` installs dependencies, generates keys,
 creates the config, starts the service, configures the firewall, and installs
-the watchdog.
+the watchdog. Works on a fresh machine too.
 
 ## Commands
 

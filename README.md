@@ -1,6 +1,6 @@
 # AI-Wireguard · WireGuard 中继标准包
 
-**版本 0.1** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
+**版本 0.2** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
 
 > **关于归属**：本项目是 ymf-vet 的**基础设施工具**（网络底座），不是喻马分知识系统的一部分。
 > 它本身完全通用，任何人都能用。关系见文末「为什么在 ymf-vet 名下」。
@@ -29,8 +29,10 @@ wg-relay menu  交互菜单
 
 ## 现状与演进
 
-**当前版本 0.1（已开源）** —— 功能完整，单机生产可用。开源软件不追求"完美才发布"——
+**当前版本 0.2（已开源）** —— 功能完整，单机生产可用。开源软件不追求"完美才发布"——
 先把能用的东西放出来，已知限制如实列在下面，后续按使用反馈演进。
+
+0.2 相对 0.1 的变化：部署改为两条路径——推荐服务器直接拉取，另保留"本地能访问 GitHub 但服务器连不上"时的中转方式；详见下方「部署」。
 
 已知限制：
 - 只在 Ubuntu 18.04 + legacy iptables 实测过；Debian 10+ 的 nft 后端、RHEL 系未验证；
@@ -45,12 +47,36 @@ wg-relay menu  交互菜单
 
 ## 部署
 
+脚本只需要存在于**服务器**上——你的本地电脑是什么系统都无所谓，它从头到尾不运行这个脚本。有两种拿到它的方式，**优先用第一种**。
+
+**方式一（推荐）：服务器直接拉取**
+
+能 SSH 上服务器就够了。脚本由服务器自己从 GitHub 拉下来，本地不参与，也不用先下载：
+
+```bash
+ssh root@<服务器IP>
+curl -fsSL https://raw.githubusercontent.com/ymf-vet/network/main/wg_relay.sh -o /usr/local/bin/wg-relay
+chmod 755 /usr/local/bin/wg-relay
+wg-relay repair
+```
+
+`-L` 不能省——它让 curl 跟随重定向，缺了在某些情况下会拉到空文件。先存成文件再执行，不用 `curl | bash` 一把梭，拉下来可以 `head` 一眼再跑。
+
+**方式二（例外）：本地能访问 GitHub、服务器却连不上时**
+
+少数情况（国内网络常见）本地能打开 GitHub，服务器却拉不动。这时把本地当中转：
+
+1. 本地浏览器打开 `https://raw.githubusercontent.com/ymf-vet/network/main/wg_relay.sh` 另存为 `wg_relay.sh`（本地有 curl 也可 `curl -fsSL <该链接> -o wg_relay.sh`；Win7/XP 没有内置 curl，用浏览器另存或 PowerShell 的 `Invoke-WebRequest`）。
+2. 传到服务器：
 ```bash
 scp wg_relay.sh root@<服务器IP>:/usr/local/bin/wg-relay
+```
+3. 登录服务器执行：
+```bash
 ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 ```
 
-全新机器同样适用 —— `repair` 会自动装依赖、生成密钥、建配置、起服务、配防火墙、装看门狗。
+两种方式走到最后一步都一样 —— `repair` 会自动装依赖、生成密钥、建配置、起服务、配防火墙、装看门狗，全新机器同样适用。
 
 ## 命令
 

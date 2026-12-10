@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI-Wireguard — WireGuard 中继标准包，单文件自足，幂等
-# 版本：0.1  （开源，MIT 许可；详见 LICENSE）
+# 版本：0.2  （开源，MIT 许可；详见 LICENSE）
 # 子命令：repair 修复 / install 重装 / add·rm·qr·list 用户管理 / check 体检 / status 原始状态 / watchdog 看门狗 / menu 菜单
 # 看门狗两层：L1 接口与防火墙自愈；L2 peer 握手停滞检测（清 endpoint 触发重协商）
 # 用法：wg_relay.sh [repair|install|add NAME|rm NAME|qr NAME|list|check|status|watchdog|menu]
@@ -9,7 +9,7 @@
 set -uo pipefail
 umask 077
 
-WG_VERSION="0.1"
+WG_VERSION="0.2"
 
 WG_CONF_DIR="${WG_CONF_DIR:-/etc/wireguard}"
 WG_IF="${WG_IF:-wg0}"
