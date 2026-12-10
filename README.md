@@ -11,6 +11,12 @@
 加固、限速、看门狗、体检全在 `wg_relay.sh` 里，不依赖任何外部配置和运行时。
 剪走这个文件夹，拷到任何 Debian/Ubuntu 机器，`repair` 一下就成服务。
 
+```
+wg-relay menu  交互菜单
+```
+
+![交互菜单](images/menu.png)
+
 ## 文件
 
 | 文件 | 说明 |
@@ -62,6 +68,11 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | `wg-relay watchdog` | 重装/重启看门狗 |
 | `wg-relay menu` | 交互菜单 |
 
+`status` 给的是原始状态（脱敏示例），密钥、端口、内网地址都已隐去——
+字段结构和权限位仍然可读，方便你看懂该关注哪几行：
+
+![原始状态（脱敏）](images/status.png)
+
 ## 内置了什么
 
 **网络层**
@@ -95,6 +106,11 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 ```
 
 看到了就照提示做 —— 客户端重新连接，或核对 Endpoint 地址。
+
+这是实际体检输出的脱敏示例——真实端口、主机名、时间都已隐去，
+但 `[ OK ]` / `[WARN]` 的结论和修复提示原样保留：
+
+![体检输出（脱敏）](images/check.png)
 
 ## 为什么在 ymf-vet 名下
 

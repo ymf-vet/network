@@ -14,6 +14,12 @@ Hardening, rate limiting, watchdog, and health check all live in `wg_relay.sh` �
 it depends on no external config or runtime. Copy this folder to any Debian/Ubuntu
 machine, run `repair`, and you have a service.
 
+```
+wg-relay menu   interactive menu
+```
+
+![Interactive menu](images/menu.png)
+
 ## Files
 
 | File | Purpose |
@@ -74,6 +80,12 @@ the watchdog.
 | `wg-relay watchdog` | Reinstall/restart the watchdog |
 | `wg-relay menu` | Interactive menu |
 
+`status` shows the raw state (redacted example below) — keys, port, and internal
+addresses are hidden, while the field structure and permissions remain readable
+so you can see which lines matter:
+
+![Raw status (redacted)](images/status.png)
+
 ## What's Built In
 
 **Networking**
@@ -115,6 +127,11 @@ may be long dead. `wg-relay check` computes it for you:
 ```
 
 Then act on the hint — have the client reconnect, or verify the endpoint address.
+
+A real health-check output (redacted): the port, hostname, and timestamps are
+hidden, but the `[ OK ]` / `[WARN]` verdicts and fix hints are left intact.
+
+![Health check output (redacted)](images/check.png)
 
 ## Why under ymf-vet?
 
