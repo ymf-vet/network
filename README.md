@@ -1,6 +1,6 @@
 # AI-Wireguard · WireGuard 中继标准包
 
-**版本 0.2** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
+**版本 0.3** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
 
 > **关于归属**：本项目是 ymf-vet 的**基础设施工具**（网络底座），不是喻马分知识系统的一部分。
 > 它本身完全通用，任何人都能用。关系见文末「为什么在 ymf-vet 名下」。
@@ -21,7 +21,8 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，约 575 行，幂等 |
+| `wg_relay.sh` | 全部功能，848 行，幂等 |
+| `tests/run.sh` | 可复现测试，20 个用例，不需要 root、不需要真实 iptables |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
 | `ROADMAP.md` | 演进备忘、设计判断依据、待办清单 |
@@ -29,21 +30,42 @@ wg-relay menu  交互菜单
 
 ## 现状与演进
 
-**当前版本 0.2（已开源）** —— 功能完整，单机生产可用。开源软件不追求"完美才发布"——
+**当前版本 0.3（已开源）** —— 功能完整，单机生产可用。开源软件不追求"完美才发布"——
 先把能用的东西放出来，已知限制如实列在下面，后续按使用反馈演进。
 
-0.2 相对 0.1 的变化：部署改为两条路径——推荐服务器直接拉取，另保留"本地能访问 GitHub 但服务器连不上"时的中转方式；详见下方「部署」。
+**0.3 相对 0.2**：一次外部实测（全新 Debian 11 最小镜像）暴露了 2 个 P0 —— 脚本打印 `[ OK ]`
+但功能实际没生效。0.3 把这两条和 4 条 P1 全部修掉，并补上了可复现的测试用例。
+明细见下方「0.3 修了什么」。
+
+**0.2 相对 0.1**：部署改为两条路径——推荐服务器直接拉取，另保留"本地能访问 GitHub 但服务器连不上"时的中转方式。
 
 已知限制：
-- 只在 Ubuntu 18.04 + legacy iptables 实测过；Debian 10+ 的 nft 后端、RHEL 系未验证；
+- 已在 **Ubuntu 18.04 + legacy iptables** 与 **Debian 11 + nf_tables 后端** 实测通过
+  （`hashlimit`、`-C` 幂等判断、`wg syncconf` 均正常）；RHEL 系未验证；
   Alpine/BusyBox 不兼容（用了进程替换、bash 4+、iproute2）
-- 未过 shellcheck
-- 无可复现的测试用例
+- 仍未过 shellcheck（开发环境没有这个工具，属于未验证而非已知有错）
+- 测试是 mock 级的：验证脚本逻辑与规则内容，不覆盖真实内核转发、真实 systemd 拉起
+- 默认子网 `10.9.0.0/24`（254 个客户端）——按中继场景设计，不做大规模设备管理
 
 演进不预设版本号或时间点——按使用反馈补兼容性、shellcheck、测试用例、英文摘要。
 具体待办与设计判断见 `ROADMAP.md`。
 
-**最短的检验方式**：把脚本丢给一个刚装好 Ubuntu 的人，只说"用这个建个 VPN"，看他能不能跑通。跑通则证明可用性，卡住的地方就是后续该改的。
+### AI 优先
+
+本项目叫 AI-Wireguard，AI 不是修饰词，而是首要使用者。单文件、子命令、结论化输出，
+都是为了让人和 AI 都能读源码、能自查。建议 AI 助手：
+
+1. 先 `wg-relay check` 做**只读体检**，再决定是否 `repair`，不要一上来就 `install`；
+2. **不要只信脚本打印的 `[ OK ]`**——用 `iptables -S`、`iptables -t nat -S`、
+   `systemctl is-active wg-quick@wg0`、`wg show` 交叉验证；
+3. 任何改动前先备份，失败时保留完整命令输出；
+4. 报问题时附脚本版本、发行版和 `check` 全文。
+
+人工用户保留一份极简 quickstart 即可（就是下面「部署」那三行）。
+
+**最短的检验方式**：把脚本和这份 README 一起交给 AI 助手，只说"在 Debian 11 上部署并验证"。
+看它能不能自己发现"脚本打印了 `[ OK ]` 但实际没生效"的情况——能发现，说明文档写清楚了；
+发现不了，说明该补的是文档，不是脚本。
 
 ## 部署
 
@@ -64,32 +86,31 @@ wg-relay repair
 
 **方式二（例外）：本地能访问 GitHub、服务器却连不上时**
 
-少数情况（国内网络常见）本地能打开 GitHub，服务器却拉不动。这时把本地当中转：
+少数情况（国内网络常见）本地能打开 GitHub，服务器却拉不动。这时把本地当中转，两步：
 
-1. 本地浏览器打开 `https://raw.githubusercontent.com/ymf-vet/network/main/wg_relay.sh` 另存为 `wg_relay.sh`（本地有 curl 也可 `curl -fsSL <该链接> -o wg_relay.sh`；Win7/XP 没有内置 curl，用浏览器另存或 PowerShell 的 `Invoke-WebRequest`）。
-2. 传到服务器：
 ```bash
+curl -fsSL https://raw.githubusercontent.com/ymf-vet/network/main/wg_relay.sh -o wg_relay.sh
 scp wg_relay.sh root@<服务器IP>:/usr/local/bin/wg-relay
-```
-3. 登录服务器执行：
-```bash
 ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 ```
 
-两种方式走到最后一步都一样 —— `repair` 会自动装依赖、生成密钥、建配置、起服务、配防火墙、装看门狗，全新机器同样适用。
+两种方式走到最后一步都一样 —— `repair` 会自动装依赖（含 iptables）、生成密钥、建配置、
+起服务、配防火墙并落盘、装看门狗。全新机器同样适用，**并且会顺手生成 `client.conf`**，
+装完就有可导入的客户端配置。
 
 ## 命令
 
 | 命令 | 作用 |
 |---|---|
-| `wg-relay check` | **体检，排障第一步**。接口/防火墙/peer 会话/资源逐项下结论 |
+| `wg-relay check` | **体检，排障第一步**。接口/防火墙/持久化/peer 会话/资源逐项下结论 |
 | `wg-relay repair` | 修复。幂等，可反复跑，不动密钥和端口 |
 | `wg-relay install` | 重装。**会换密钥和端口**，需输入 YES 确认 |
 | `wg-relay add NAME` | 加用户，自动分配 IP，打印配置和二维码 |
 | `wg-relay rm NAME` | 删用户 |
 | `wg-relay list` | 列出所有客户端 + 在线 peer |
 | `wg-relay qr NAME` | 显示指定用户二维码 |
-| `wg-relay status` | 原始输出（wg show + iptables），要自己看细节时用 |
+| `wg-relay status` | 原始输出（wg show + iptables + 持久化状态） |
+| `wg-relay help` | 用法与环境变量一览 |
 | `wg-relay version` | 显示版本号 |
 | `wg-relay watchdog` | 重装/重启看门狗 |
 | `wg-relay menu` | 交互菜单 |
@@ -99,22 +120,68 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 
 ![原始状态（脱敏）](images/status.png)
 
+## 环境变量
+
+全部可选，不设就用默认值。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `WG_SERVER_IP` | 自动检测 | 服务器公网 IP。自动检测失败（或机器在 NAT 后面）时指定 |
+| `WG_RATE` | `1000` | UDP 限速，包/秒/单 IP。默认值已高于常见家宽链路，不再是瓶颈 |
+| `WG_STALL_SEC` | `180` | 握手停滞阈值，`check` 与看门狗共用同一个值 |
+| `WG_DNS` | `1.1.1.1, 8.8.8.8` | 写进客户端配置的 DNS |
+| `WG_MTU` | `1420` | 隧道 MTU。走 TUN 类客户端（mihomo/sing-box）时可降到 1280 |
+| `WG_SUBNET` | `10.9.0` | 内网前缀，改看门狗会跟着改 |
+| `WG_IF` | `wg0` | 接口名 |
+
 ## 内置了什么
 
 **网络层**
 - `ip_forward` + 安全基线（syncookies、rp_filter、禁重定向、log_martians）落 `/etc/sysctl.d/`
 - `FORWARD` 默认 `DROP`，只放行 conntrack 已建立 + 进出 wg0 —— 防被当开放代理
 - NAT 伪装
-- UDP 端口 hashlimit 20 包/秒/单 IP —— 防泛洪打穿隧道
+- UDP 端口 hashlimit **1000 包/秒/单 IP**（`WG_RATE` 可调）—— 防泛洪打穿隧道
+- 改端口后自动清理旧端口的残留限速规则
 
-**看门狗（两层）**
-- **L1 接口层**：wg0 不在、地址丢失、iptables 规则被清 → 重启接口并重配
-- **L2 会话层**：peer 握手停滞超过 180 秒 → 清空 endpoint 强制重协商
+**持久化**
+- 规则会写进 `/etc/iptables/rules.v4`，并在有 `netfilter-persistent` 时 `save`
+- 没有的话 `repair` 会尝试装 `iptables-persistent`；装不上则明确警告"重启后会丢"
+
+**看门狗（两层，每 2 分钟）**
+- **L1 接口层**：wg0 不在、地址丢失、`FORWARD` 策略被改回 ACCEPT、限速规则被清 → 重启接口并重配
+- **L2 会话层**：peer 握手停滞超过 `WG_STALL_SEC` → 清空 endpoint 强制重协商
   - 这是治"家宽换 IP 后隧道假死"的关键。原版看门狗只查接口，握手停了它完全不知道
   - 从未握手的 peer 不会被误伤（`epoch=0` 跳过）
-  - 阈值可用环境变量 `WG_STALL_SEC` 调整
+  - **带退避**：同一个 peer 清过之后按 5/10/15…分钟（上限 60 分钟）递增等待，
+    不会每 2 分钟对一台已离线的设备重复动作、把日志刷满
+- 日志 `/var/log/wg-watchdog.log`，自带 `logrotate`（每周、留 4 份）
 
 **自愈不动的东西**：密钥、端口、客户端配置。反复跑 `repair` 不会让你手机上的配置失效。
+
+## 0.3 修了什么
+
+来自 2026-12-11 的一次 Debian 11 全新机器实测。核心问题不是"功能缺"，而是**失败不可见**：
+脚本用 `set -uo pipefail`（没有 `-e`）、每条 iptables 调用都带 `2>/dev/null`、最后无条件打印 `[ OK ]`。
+
+| 级别 | 问题 | 现在 |
+|---|---|---|
+| P0 | 不装 `iptables`，Debian 11 最小镜像只有 nft，于是所有规则静默失败、`repair` 仍返回 0 | 依赖里含 iptables；`ensure_firewall` 开头硬失败；写完规则再验一遍才允许打印 OK |
+| P0 | `install` 不调用 `ensure_sysctl`，全新机器 `ip_forward=0`，装完上不了网 | `install` 先开转发；并回读 `/proc` 确认真的生效 |
+| P1 | `repair` 用 `wg-quick up` 手工拉接口，systemd 单元停在 inactive，看门狗 L1 的 `restart` 因 "already exists" 失败 → 自愈失效 | 统一 `systemctl enable --now`；发现接口是手工起的会主动交给 systemd 托管 |
+| P1 | 限速 20 包/秒 ≈ 224 kbps，单客户端基本不可用 | 默认 1000/秒，`WG_RATE` 可调 |
+| P1 | 规则不落盘，重启后 `FORWARD DROP` 与限速静默丢失，且没有任何地方报警 | `persist_firewall` 落盘 + `check` 增加"是否已持久化"一项 |
+| P1 | 全新机器走 `repair` 拿不到 `client.conf`，此时 `add client` 会撞重复 peer 让 `wg syncconf` 报错 | `repair` 也生成 `client.conf`；`add` 追加前检查公钥是否已存在 |
+| P2 | 看门狗把 `IF`/`SUBNET` 写死，改了子网就每 2 分钟重启一次接口 | 生成时插值 |
+| P2 | L2 清 endpoint 无退避、日志无轮转 | 指数退避 + logrotate |
+| P2 | `check` 判断 `FORWARD` 策略依赖 `-S` 首行 | 改成匹配 `-P FORWARD DROP` |
+| P2 | `check` 活跃阈值写死 180 秒，与 `WG_STALL_SEC` 脱节 | 共用同一个变量 |
+| P3 | `server_ip` 依赖 curl，而最小镜像没有 curl | 先用 `ip route get` 反查源地址，curl 只作增强 |
+| P3 | `backup` 在 `/etc/wireguard` 不存在时直接退出 | 目录不存在就跳过 |
+| P3 | 无 `help` 子命令；`[ -- ]` 易被误读为故障 | `help` 返回 0 并列出环境变量；改标 `[IDLE]` |
+
+修的过程中还发现一个**自己写出来的坑**：`set -o pipefail` 下 `iptables -S | grep -q` 会因为
+`grep -q` 提前退出让上游吃到 SIGPIPE，整条管道被判失败——规则明明在也会报"缺失"，
+看门狗还会因此每 2 分钟重启一次接口。现在统一用 `iptables -S` 取回变量再匹配。
 
 ## 排障口诀
 
@@ -138,11 +205,39 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 
 ![体检输出（脱敏）](images/check.png)
 
+## 只换端口，不换密钥
+
+出现"突然连不上"或"速度断崖式下跌"时，先分清是故障还是被干扰。**不要直接跑 `install`**
+——它会同时换密钥和端口，所有客户端都要重新导入配置。
+
+最小动作是只改端口：
+
+```bash
+wg-relay check                                          # 先确认不是接口/规则问题
+sed -i 's/^ListenPort.*/ListenPort = 38743/' /etc/wireguard/wg0.conf
+systemctl restart wg-quick@wg0
+wg-relay repair                                         # 重建限速规则并落盘（旧端口的会顺手清掉）
+```
+
+客户端配置里的 `Endpoint` 端口要同步改，否则握手不会成功——这一步脚本帮不了。
+
+## 测试
+
+```bash
+bash tests/run.sh          # 20 个用例，几十秒跑完
+bash tests/run.sh P1       # 只跑名字里含 P1 的
+```
+
+测试不碰真实系统：`iptables`/`wg`/`systemctl`/`ip`/`apt-get` 全部被替换成
+"记录调用 + 维护状态文件"的 mock，所以普通用户身份、Windows 的 Git Bash 里都能跑。
+覆盖的是**行为**而不是实现：缺 iptables 必须失败退出、`install` 必须先开转发、
+重复 `repair` 规则集必须完全一致、看门狗三分钟内不能对同一 peer 动作两次。
+
 ## 为什么在 ymf-vet 名下
 
 `ymf-vet` 是喻马分（yumafen）相关项目的组织。喻马分是一套兽医知识工程体系——
 16 个专业单据模块、卷宗、专家包，规格复杂、持续演进。本项目**不是**这套知识系统的一部分，
-而是它背后的一块基础设施：一台给开发和协作用的远程接入中继。
+而是它背后的一块基础设施：一台给开发和协作用远程接入的中继。
 
 把它单独开源，有两个原因：一是它本身完全通用——任何需要一台稳定中继的人都用得上，
 和兽医知识毫无关系；二是它从真实运维事故里长出来（磁盘写满、家宽 IP 变化导致隧道假死、
