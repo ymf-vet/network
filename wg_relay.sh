@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI-Wireguard — WireGuard 中继标准包，单文件自足，幂等
-# 版本：0.3  （开源，MIT 许可；详见 LICENSE）
+# 版本：0.3  build 2026-12-12（开源，MIT 许可；详见 LICENSE）
 # 子命令：repair 修复 / install 重装 / upgrade 自升级 / add·rm·qr·list 用户管理
 #         check 体检 / status 原始状态 / watchdog 看门狗 / help 帮助 / menu 菜单
 # 看门狗两层：L1 接口与防火墙自愈；L2 peer 握手停滞检测（清 endpoint 触发重协商）
@@ -13,6 +13,9 @@ set -uo pipefail
 umask 077
 
 WG_VERSION="0.3"
+# 构建标识：同一个版本号可能改过多次，光看 0.3 分不清装的是哪个。
+# 用日期，天然单调，可以直接比较大小；`wg-relay version` 会打印出来。
+WG_BUILD="2026-12-12"
 
 WG_CONF_DIR="${WG_CONF_DIR:-/etc/wireguard}"
 WG_IF="${WG_IF:-wg0}"
@@ -510,7 +513,7 @@ cmd_check(){
     # 全链路体检：只读，不改任何东西。每一项都给出明确结论，不用自己看原始输出。
     local fail=0 war=0
     echo "===== WireGuard 中继体检 ====="
-    printf 'wg-relay %s  主机 %s  内核 %s  %s\n\n' "$WG_VERSION" "$(hostname)" "$(uname -r)" "$(date '+%F %T')"
+    printf 'wg-relay %s (build %s)  主机 %s  内核 %s  %s\n\n' "$WG_VERSION" "$WG_BUILD" "$(hostname)" "$(uname -r)" "$(date '+%F %T')"
 
     # --- 1. 接口 ---
     if ip link show "$WG_IF" >/dev/null 2>&1; then
@@ -789,7 +792,7 @@ cmd_qr(){
 
 cmd_help(){
     cat <<EOS
-wg-relay (AI-Wireguard) $WG_VERSION — WireGuard 中继标准包（单文件，幂等）
+wg-relay (AI-Wireguard) $WG_VERSION build $WG_BUILD — WireGuard 中继标准包（单文件，幂等）
 
 用法: wg-relay <命令> [参数]
 
@@ -841,6 +844,7 @@ remote_fetch(){   # $1 = 输出文件；成功 0
 }
 
 remote_version(){ grep -m1 '^WG_VERSION=' "$1" 2>/dev/null | cut -d'"' -f2; }
+remote_build(){ grep -m1 '^WG_BUILD=' "$1" 2>/dev/null | cut -d'"' -f2; }
 
 preflight_upgrade(){   # $1 = 新脚本；0 = 可以升，非 0 = 拒绝
     local new="$1" f=0 avail
@@ -864,9 +868,9 @@ preflight_upgrade(){   # $1 = 新脚本；0 = 可以升，非 0 = 拒绝
 
 cmd_upgrade(){
     need_root
-    local mode="${1:-ask}" tmp cur new target bak
+    local mode="${1:-ask}" tmp cur new curbuild newbuild target bak
     target="${WG_BIN_DIR}/wg-relay"
-    info "检查更新：$WG_UPDATE_URL"
+    info "检查更新：$WG_UPDATE_URL（本地 $WG_VERSION build $WG_BUILD）"
     tmp=$(mktemp) || die "无法创建临时文件"
     if ! remote_fetch "$tmp"; then
         rm -f "$tmp"
@@ -875,20 +879,31 @@ cmd_upgrade(){
         return 1
     fi
     cur="$WG_VERSION"; new=$(remote_version "$tmp")
+    curbuild="$WG_BUILD"; newbuild=$(remote_build "$tmp")
     if [ -z "$new" ]; then rm -f "$tmp"; die "远端脚本里读不到版本号，拒绝升级"; fi
 
     if [ "$new" = "$cur" ]; then
-        rm -f "$tmp"
-        ok "已是最新版本 $cur，未做任何改动"
-        return 0
-    fi
-    if ! ver_gt "$new" "$cur"; then
-        rm -f "$tmp"
-        warn "本地 $cur 比仓库 $new 新（可能正在开发），不升级"
-        return 0
+        # 版本号相同不代表文件相同：同一个版本可能修过多次，用构建标识区分
+        if [ -z "$newbuild" ] || [ "$newbuild" = "$curbuild" ]; then
+            rm -f "$tmp"
+            ok "已是最新版本 $cur build $curbuild，未做任何改动"
+            return 0
+        fi
+        if ! ver_gt "$newbuild" "$curbuild"; then
+            rm -f "$tmp"
+            warn "同版本但本地构建更新（本地 $curbuild / 仓库 $newbuild），不降级"
+            return 0
+        fi
+        info "同版本新构建：$cur build $curbuild → build $newbuild"
+    else
+        if ! ver_gt "$new" "$cur"; then
+            rm -f "$tmp"
+            warn "本地 $cur 比仓库 $new 新（可能正在开发），不升级"
+            return 0
+        fi
+        info "发现新版本：$cur build $curbuild → $new build ${newbuild:-未知}"
     fi
 
-    info "发现新版本：$cur → $new"
     if [ "$mode" = "check" ]; then rm -f "$tmp"; return 10; fi
     if [ "$mode" != "yes" ]; then
         local a
@@ -903,16 +918,16 @@ cmd_upgrade(){
     fi
     ok "诊断通过"
 
-    bak="${target}.bak-${cur}"
+    bak="${target}.bak-${cur}-${curbuild}"
     [ -f "$target" ] && cp -a "$target" "$bak" 2>/dev/null || true
     cp "$tmp" "${target}.new" || { rm -f "$tmp"; die "写入 ${target}.new 失败"; }
     chmod 755 "${target}.new"
     mv "${target}.new" "$target" || { rm -f "$tmp"; die "替换 $target 失败"; }
     rm -f "$tmp"
-    ok "已更新到 $new（旧版备份：${bak}）"
+    ok "已更新到 $new build ${newbuild:-未知}（旧版备份：${bak}）"
 
     if ! "$target" repair; then
-        warn "新版 repair 失败，回滚到 $cur"
+        warn "新版 repair 失败，回滚到 $cur build $curbuild"
         if [ -f "$bak" ]; then
             cp -a "$bak" "$target"
             "$target" repair >/dev/null 2>&1 || warn "回滚后 repair 仍失败，请手工检查"
@@ -921,7 +936,7 @@ cmd_upgrade(){
         fi
         die "升级失败，已回滚"
     fi
-    ok "升级完成：$cur → $new"
+    ok "升级完成：$cur build $curbuild → $new build ${newbuild:-未知}"
 }
 
 cmd_menu(){
@@ -971,7 +986,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         list)         cmd_list ;;
         check|doctor) cmd_check ;;
         status)       status ;;
-        version|-v|--version) echo "wg-relay (AI-Wireguard) $WG_VERSION" ;;
+        version|-v|--version) echo "wg-relay (AI-Wireguard) $WG_VERSION (build $WG_BUILD)" ;;
         help|-h|--help) cmd_help ;;
         watchdog)     need_root; install_watchdog ;;
         menu)         cmd_menu ;;

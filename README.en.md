@@ -33,8 +33,8 @@ wg-relay menu   interactive menu
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, 980 lines, idempotent |
-| `tests/run.sh` | Reproducible tests, 30 cases, no root and no real iptables needed |
+| `wg_relay.sh` | All functionality, 995 lines, idempotent |
+| `tests/run.sh` | Reproducible tests, 33 cases, no root and no real iptables needed |
 | `README.md` | Usage guide (Chinese) |
 | `README.en.md` | This file (English) |
 | `ROADMAP.md` | Evolution notes, design rationale, to-do list |
@@ -139,7 +139,7 @@ produces a `client.conf` you can import right away.
 | `wg-relay qr NAME` | Show a client's QR code |
 | `wg-relay status` | Raw output (`wg show` + iptables + persistence) |
 | `wg-relay help` | Usage and environment variables |
-| `wg-relay version` | Show version |
+| `wg-relay version` | Version **and build stamp** (`0.3 (build 2026-12-12)`) |
 | `wg-relay watchdog` | Reinstall/restart the watchdog |
 | `wg-relay menu` | Interactive menu |
 
@@ -175,14 +175,16 @@ wg-relay upgrade --yes      # non-interactive, for timers; still refuses when di
 Diagnose first, change later. Any failed gate stops the whole thing:
 
 1. Remote unreachable (common for mainland-China servers) → error with a manual path, nothing touched
-2. Same version → `already up to date, nothing changed`
-3. Local newer than remote (mid-development) → never downgrades
-4. **Environment diagnosis**: systemd and iptables present, disk space, `bash -n` on the
+2. Same version **and** same build → `already up to date, nothing changed`
+3. Same version, different build → treated as a new build and goes through diagnosis
+   (one version number may have been patched several times; comparing versions alone misses it)
+4. Local newer than remote (mid-development) → never downgrades
+5. **Environment diagnosis**: systemd and iptables present, disk space, `bash -n` on the
    download, plausible file size, and **whether the current health check has any FAIL**
-5. All green → back up the old binary to `wg-relay.bak-<old version>` → replace → `repair` → `check`
-6. `repair` fails → **automatic rollback** to the backup, then `repair` again
+6. All green → back up to `wg-relay.bak-<version>-<build>` → replace → `repair` → `check`
+7. `repair` fails → **automatic rollback** to the backup, then `repair` again
 
-Gate 4 refusing on a FAIL is deliberate: stacking a new version on a broken environment
+Gate 5 refusing on a FAIL is deliberate: stacking a new version on a broken environment
 turns one problem into two. So this output is normal and intended — **update found, but
 not upgradable right now**:
 
@@ -192,6 +194,10 @@ not upgradable right now**:
 [WARN] 诊断：当前体检有 FAIL 项，先把问题修掉再升级（跑 wg-relay check 看详情）
 [FAIL] 检测到 0.4，但当前环境不适合升级，未做任何改动。修好上面的问题后再跑 wg-relay upgrade
 ```
+
+**Which build is installed?** `wg-relay version` prints `0.3 (build 2026-12-12)`, and the
+first line of `check` carries the same stamp. When one version number has been patched
+several times, that line is how you tell your copy from the server's.
 
 **No timer is installed by default.** Automatically pulling code off the network and
 installing it as root is the single action in this project most likely to leave you
@@ -401,7 +407,7 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 30 cases
+bash tests/run.sh          # 33 cases
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
 

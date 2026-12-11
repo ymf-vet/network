@@ -21,8 +21,8 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，980 行，幂等 |
-| `tests/run.sh` | 可复现测试，30 个用例，不需要 root、不需要真实 iptables |
+| `wg_relay.sh` | 全部功能，995 行，幂等 |
+| `tests/run.sh` | 可复现测试，33 个用例，不需要 root、不需要真实 iptables |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
 | `ROADMAP.md` | 演进备忘、设计判断依据、待办清单 |
@@ -117,7 +117,7 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | `wg-relay qr NAME` | 显示指定用户二维码 |
 | `wg-relay status` | 原始输出（wg show + iptables + 持久化状态） |
 | `wg-relay help` | 用法与环境变量一览 |
-| `wg-relay version` | 显示版本号 |
+| `wg-relay version` | 显示版本号**和构建标识**（`0.3 (build 2026-12-12)`） |
 | `wg-relay watchdog` | 重装/重启看门狗 |
 | `wg-relay menu` | 交互菜单 |
 
@@ -152,14 +152,15 @@ wg-relay upgrade --yes      # 非交互，给定时任务用；诊断不过照�
 流程是**先诊断再动手**，任何一步不过就停：
 
 1. 取不到远端（国内服务器连不上 GitHub 很常见）→ 报错并给出手工路径，不动系统
-2. 版本相同 → `已是最新版本 x.y，未做任何改动`
-3. 本地比仓库新（在开发中）→ 不降级
-4. **环境诊断**：systemd / iptables 在不在、磁盘够不够、下载内容 `bash -n` 过不过、
+2. 版本与构建都相同 → `已是最新版本 0.3 build 2026-12-12，未做任何改动`
+3. 版本号相同但构建不同 → 视为新构建，照常走诊断（同一个 0.3 可能修过好几次，只比版本号会漏）
+4. 本地比仓库新（在开发中）→ 不降级
+5. **环境诊断**：systemd / iptables 在不在、磁盘够不够、下载内容 `bash -n` 过不过、
    体积像不像话、以及**当前体检有没有 FAIL**
-5. 诊断通过 → 备份旧版到 `wg-relay.bak-<旧版本>` → 替换 → 跑 `repair` → 输出 `check`
-6. `repair` 失败 → **自动回滚**到备份并再跑一次 `repair`
+6. 诊断通过 → 备份旧版到 `wg-relay.bak-<版本>-<构建>` → 替换 → 跑 `repair` → 输出 `check`
+7. `repair` 失败 → **自动回滚**到备份并再跑一次 `repair`
 
-第 4 步里"体检有 FAIL 就不升"是刻意的：在坏环境上叠新版本，只会让排查变成两件事。
+第 5 步里"体检有 FAIL 就不升"是刻意的：在坏环境上叠新版本，只会让排查变成两件事。
 所以你会看到这种输出——**检测到更新，但当前不适合升级**：
 
 ```
@@ -168,6 +169,9 @@ wg-relay upgrade --yes      # 非交互，给定时任务用；诊断不过照�
 [WARN] 诊断：当前体检有 FAIL 项，先把问题修掉再升级（跑 wg-relay check 看详情）
 [FAIL] 检测到 0.4，但当前环境不适合升级，未做任何改动。修好上面的问题后再跑 wg-relay upgrade
 ```
+
+**装的是哪个版本，随时可查**：`wg-relay version` 打印 `0.3 (build 2026-12-12)`，
+`check` 的首行也带构建标识。同一个版本号改过多次时，靠这一行区分你手上和服务器上是不是同一份。
 
 **默认不装定时器。** 定时把网络上的代码以 root 身份装进机器，是这个项目里最接近
 "让用户某天突然连不上"的动作。想自动跑的话自己加，配方如下（周检，只提醒不升级）：
@@ -350,7 +354,7 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 30 个用例
+bash tests/run.sh          # 33 个用例
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
 

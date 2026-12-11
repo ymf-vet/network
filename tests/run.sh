@@ -516,11 +516,12 @@ t_warn_goes_to_stderr(){
     assert_contains "$cap" "hello" "warn 应写 stderr"
 }
 
-fake_remote(){   # $1=版本 $2=repair 的退出码；输出一个"像样的"远端脚本路径
+fake_remote(){   # $1=版本 $2=repair 退出码 [$3=构建标识]
     local f="$T/remote.sh" i
     {
         echo '#!/usr/bin/env bash'
         printf 'WG_VERSION="%s"\n' "$1"
+        printf 'WG_BUILD="%s"\n' "${3:-2026-12-12}"
         printf 'case "${1:-}" in repair) exit %s ;; esac\n' "${2:-0}"
         echo 'exit 0'
         for i in $(seq 1 300); do echo "# padding $i ---------------------------------------------"; done
@@ -551,7 +552,7 @@ t_upgrade_applies(){
     assert_rc "$rc" 0 "诊断通过时应升级成功"
     assert_file "$WG_BIN_DIR/wg-relay" "应替换成新脚本"
     assert_contains "$(cat "$WG_BIN_DIR/wg-relay" 2>/dev/null)" 'WG_VERSION="9.9"' "装上的必须是新版本"
-    assert_file "$WG_BIN_DIR/wg-relay.bak-0.3" "旧版要留备份"
+    assert_file "$WG_BIN_DIR/wg-relay.bak-0.3-2026-12-12" "旧版要留备份（版本+构建）"
 }
 
 t_upgrade_refuses_when_unhealthy(){
@@ -655,6 +656,42 @@ t_check_client_conf_count(){
     assert_not_contains "$out" "没有任何客户端配置" "不能误报没有配置"
 }
 
+t_version_shows_build(){
+    local out
+    out=$(bash "$SCRIPT" version 2>&1)
+    assert_contains "$out" "0.3" "版本号要在"
+    assert_contains "$out" "build" "只给 0.3 分不清是哪次改动，必须带构建标识"
+    out=$(bash "$SCRIPT" help 2>&1)
+    assert_contains "$out" "build" "help 里也要能看到构建标识"
+}
+
+t_upgrade_same_version_new_build(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    cp "$SCRIPT" "$WG_BIN_DIR/wg-relay"
+    FAKE_REMOTE=$(fake_remote 0.3 0 2099-01-01); export FAKE_REMOTE
+    local out rc
+    out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "同版本新构建应当能升上去"
+    assert_contains "$out" "同版本新构建" "要说明是构建变了，不是版本变了"
+    assert_contains "$(cat "$WG_BIN_DIR/wg-relay")" 'WG_BUILD="2099-01-01"' "新构建要真的装上去"
+}
+
+t_upgrade_same_build_skips(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    cp "$SCRIPT" "$WG_BIN_DIR/wg-relay"
+    local before
+    before=$(md5sum < "$WG_BIN_DIR/wg-relay")
+    FAKE_REMOTE=$(fake_remote 0.3 0 2026-12-12); export FAKE_REMOTE
+    local out
+    out=$( (cmd_upgrade yes) 2>&1 )
+    assert_contains "$out" "已是最新版本" "版本和构建都一样就是最新"
+    assert_eq "$(md5sum < "$WG_BIN_DIR/wg-relay")" "$before" "不能重写文件"
+}
+
 t_check_idle_label(){
     load
     seed_server_conf
@@ -675,6 +712,8 @@ ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_idempotent t_install_stops_before_start t_warn_goes_to_stderr
      t_upgrade_no_update t_upgrade_applies t_upgrade_refuses_when_unhealthy
      t_upgrade_rejects_bad_payload t_upgrade_no_network t_upgrade_rollback
+     t_upgrade_same_version_new_build t_upgrade_same_build_skips
+     t_version_shows_build
      t_watchdog_l1_repair t_watchdog_l2_backoff t_check_silences_verbose_probe
      t_check_idle_label)
 
