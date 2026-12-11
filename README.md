@@ -191,6 +191,9 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 - `FORWARD` 默认 `DROP`，只放行 conntrack 已建立 + 进出 wg0 —— 防被当开放代理
 - NAT 伪装
 - UDP 端口 hashlimit **1000 包/秒/单 IP**（`WG_RATE` 可调）—— 防泛洪打穿隧道
+  - 规则挂在 `INPUT --dport <端口>` 上，匹配的是**客户端发往服务器**的包。所以它直接限制上行，
+    但也会**间接限制下行**——TCP 下载要靠回程 ACK，而 ACK 正好走这条规则。
+    只看代码容易误判成"只限上行"，调参时会算错
   - 计数按**源 IP**：家宽 NAT 后面所有设备共用同一份配额，手机和电脑同时用是抢同一个 1000
 - 改端口后自动清理旧端口的残留限速规则
 
@@ -347,9 +350,12 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 30 个用例，几十秒跑完
+bash tests/run.sh          # 30 个用例
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
+
+Linux 上几秒跑完；Windows 的 Git Bash 里会因为每次进程创建都要过一遍安全软件而慢很多
+（本机实测 3–5 分钟），用例本身不变。
 
 测试不碰真实系统：`iptables`/`wg`/`systemctl`/`ip`/`apt-get`/`curl` 全部被替换成
 "记录调用 + 维护状态文件"的 mock，所以普通用户身份、Windows 的 Git Bash 里都能跑。

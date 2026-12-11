@@ -218,6 +218,10 @@ changes to the script no longer pass through your confirmation.
   traffic pass — prevents the host becoming an open proxy
 - NAT masquerading
 - UDP port hashlimit of **1000 packets/sec per IP** (`WG_RATE` tunable)
+  - The rule sits on `INPUT --dport <port>`, so it matches packets the **client sends**.
+    It caps upstream directly, but also **throttles downstream indirectly** — TCP downloads
+    need return ACKs, and ACKs travel through this same rule. Reading the code alone makes
+    it easy to assume "upstream only" and mis-size the value
   - Counted per **source IP**: everything behind one home NAT shares a single
     quota, so phone and laptop compete for the same 1000
 - Stale rate-limit rules from a previous port are cleaned up automatically
@@ -397,9 +401,12 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 30 cases, takes seconds
+bash tests/run.sh          # 30 cases
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
+
+Seconds on Linux; on Windows/Git Bash every process spawn goes through the
+security agent, so the same suite takes minutes (3–5 measured here).
 
 Nothing touches the real system: `iptables`/`wg`/`systemctl`/`ip`/`apt-get`/`curl` are
 replaced by mocks that record calls and keep state files, so it runs as a normal
