@@ -47,6 +47,9 @@ wg-relay menu  交互菜单
 - 仍未过 shellcheck（开发环境没有这个工具，属于未验证而非已知有错）
 - 测试是 mock 级的：验证脚本逻辑与规则内容，不覆盖真实内核转发、真实 systemd 拉起
 - 默认子网 `10.9.0.0/24`（254 个客户端）——按中继场景设计，不做大规模设备管理
+- 支持 Debian 10+/Ubuntu 18.04+，但 **EOL 发行版的软件源会 404**（Debian 11 的 `curl` 就是）。
+  这时 `repair` 会明确告诉你哪个包没装上，而不是继续跑下去；建议 `ubuntu pro attach`
+  或升级到 22.04/24.04
 
 演进不预设版本号或时间点——按使用反馈补兼容性、shellcheck、测试用例、英文摘要。
 具体待办与设计判断见 `ROADMAP.md`。
@@ -130,7 +133,7 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `WG_SERVER_IP` | 自动检测 | 服务器公网 IP。自动检测失败（或机器在 NAT 后面）时指定 |
-| `WG_RATE` | `1000` | UDP 限速，包/秒/单 IP。默认值已高于常见家宽链路，不再是瓶颈 |
+| `WG_RATE` | `1000` | UDP 限速，包/秒/单 IP。默认值已高于常见家宽链路，不再是瓶颈。调低会导致下行远低于预期，判据是 `iptables -L INPUT -v` 里 DROP 计数持续增长 |
 | `WG_STALL_SEC` | `180` | 握手停滞阈值，`check` 与看门狗共用同一个值 |
 | `WG_DNS` | `1.1.1.1, 8.8.8.8` | 写进客户端配置的 DNS |
 | `WG_MTU` | `1420` | 隧道 MTU。走 TUN 类客户端（mihomo/sing-box）时可降到 1280 |
@@ -188,6 +191,7 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 - `FORWARD` 默认 `DROP`，只放行 conntrack 已建立 + 进出 wg0 —— 防被当开放代理
 - NAT 伪装
 - UDP 端口 hashlimit **1000 包/秒/单 IP**（`WG_RATE` 可调）—— 防泛洪打穿隧道
+  - 计数按**源 IP**：家宽 NAT 后面所有设备共用同一份配额，手机和电脑同时用是抢同一个 1000
 - 改端口后自动清理旧端口的残留限速规则
 
 **持久化**
@@ -252,6 +256,77 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 但 `[ OK ]` / `[WARN]` 的结论和修复提示原样保留：
 
 ![体检输出（脱敏）](images/check.png)
+
+## 客户端接入：第三方客户端与分流
+
+`client.conf` 里带了 `PersistentKeepalive = 25`，官方客户端（WireGuard 官方 App / wg-quick）
+导入即用，不用管这一节。
+
+**用 mihomo / sing-box / Clash 系的，必须自己补一行 `persistent-keepalive: 25`。**
+它们的 `wireguard` 出站不会继承这个设置，漏掉的症状极具迷惑性：
+
+- 同一目标连续请求，三次里只成功一次
+- 报错形如 `dial tcp 10.9.0.3:xxxxx->1.2.3.4:443: context deadline exceeded`
+- 隧道内 DNS 间歇超时（`all DNS requests failed ... i/o timeout`）
+- 但服务端看一切正常：有握手、有流量计数、`systemctl is-active` 全绿
+
+根因是家宽在运营商 CGNAT 后面，UDP 映射会静默过期；映射一失效，服务器回来的加密包全被丢弃，
+而 WireGuard 只在有流量时才重新握手，于是每次新建连接都要先等一次重握手。
+
+顺带两个配套项：
+
+- **MTU 降到 1280**（`WG_MTU=1280` 生成配置，或在客户端侧改）
+- **TUN 模式必须把服务器 IP 排除出隧道**：`route-exclude-address: <服务器IP>/32`。
+  否则隧道自己发往服务器的 UDP 会被自己的虚拟网卡捕获，形成回环，表现是隧道建不起来、
+  连 SSH 都超时。路由表里会出现一堆 `/27` `/29` 碎片，那是正常的——它们拼起来正好把
+  服务器地址空出来，让它从物理网卡直出
+
+**验证 TUN 是否真的在网络层生效，不能用浏览器测**（浏览器读系统代理，测的是代理链路）：
+
+```bash
+curl --noproxy '*' https://www.google.com     # 裸 socket，完全不读代理配置
+curl --noproxy '*' https://ipinfo.io/ip       # 出口 IP 应该等于服务器 IP
+curl --noproxy '*' https://www.baidu.com      # 国内仍直连，分流没被破坏
+```
+
+排查时避开两个误区：
+
+- **不要用 `ping 隧道内网 IP` 判断丢包**。用户态协议栈本来就不回 ICMP，实测 80% 丢包完全是假象
+- **不要只看 `wg show` 的握手时间**。握手正常 ≠ 数据面正常，这两件事可以分离
+
+## 看门狗日志怎么读
+
+```bash
+tail -20 /var/log/wg-watchdog.log
+```
+
+| 看到什么 | 说明 |
+|---|---|
+| 连续 `L2 stalled peer ... clearing endpoint`，但客户端明明在线 | 通常不是客户端问题，是**线路在被干扰或丢包** |
+| 完全没有 L2 记录，但 `check` 报停滞 | 更像客户端侧的问题（NAT 超时、防火墙拦 UDP） |
+| `L1 broken, repairing` | 接口或防火墙规则真的掉了，属于脚本自愈的范畴 |
+
+同一个 peer 清过 endpoint 后会按 5/10/15…分钟（上限 60 分钟）退避，所以正常运行时
+这条日志不会刷屏；一旦开始密集出现，就是线路信号。日志自带 logrotate（每周、留 4 份）。
+
+## 速度与稳定性的诚实说明
+
+实测口径：中国电信家宽 → 美东落地，WireGuard 隧道，服务端 1 核 977M。
+
+| 指标 | 实测 |
+|---|---|
+| 下行峰值 | 9–10 Mbps（波动 5–10） |
+| 上行 | 3.6 Mbps |
+| 隧道 RTT | 302 ms，mdev 2.8 ms，0% 丢包 |
+
+- **1080p 刚好够**（余量 1.2–1.9 倍，不是充裕），720p 流畅，4K 不够
+- **体感"钝"主要是 RTT 不是带宽**：300 ms 下 TLS 握手要 600 ms，一个 20 请求的页面
+  首屏就多等好几秒。同样 10 Mbps，RTT 从 300 降到 50，体感差异比提带宽明显得多
+- **放宽限速不会变快**：实测把 1000 提到 20000，同一个 50 MB 文件从 9.85 掉到 5.15 Mbps。
+  瓶颈是链路，不是配额——所以默认值就停在"刚好不再成为瓶颈"的档位
+- **别反复跑峰值测速**：加密 UDP 流量短时间上量后容易被打标，实测 16 分钟内从可用跌到
+  不可用（跨境丢包 15%）。要长期稳定，传输方式比参数更关键（TCP 伪装类，需服务端另装，
+  超出本脚本范围）
 
 ## 只换端口，不换密钥
 

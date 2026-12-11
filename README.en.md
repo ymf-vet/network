@@ -57,6 +57,9 @@ Known limitations:
   real kernel forwarding or a real systemd start.
 - The default subnet is `10.9.0.0/24` (254 clients) — sized for a relay, not
   for large-scale device management. See `ROADMAP.md` for the reasoning.
+- Debian 10+/Ubuntu 18.04+ are supported, but **EOL distributions have 404ing
+  mirrors** (Debian 11's `curl` is one). `repair` then names the package that
+  failed instead of carrying on; use `ubuntu pro attach` or upgrade to 22.04/24.04.
 
 Evolution has no preset version numbers or dates — compatibility, shellcheck,
 tests, and documentation improve in response to real usage. See `ROADMAP.md`
@@ -215,6 +218,8 @@ changes to the script no longer pass through your confirmation.
   traffic pass — prevents the host becoming an open proxy
 - NAT masquerading
 - UDP port hashlimit of **1000 packets/sec per IP** (`WG_RATE` tunable)
+  - Counted per **source IP**: everything behind one home NAT shares a single
+    quota, so phone and laptop compete for the same 1000
 - Stale rate-limit rules from a previous port are cleaned up automatically
 
 **Persistence**
@@ -291,6 +296,85 @@ A real health-check output (redacted): the port, hostname, and timestamps are
 hidden, but the `[ OK ]` / `[WARN]` verdicts and fix hints are left intact.
 
 ![Health check output (redacted)](images/check.png)
+
+## Clients: third-party apps and split tunnelling
+
+`client.conf` ships with `PersistentKeepalive = 25`, so the official WireGuard app and
+`wg-quick` work out of the box and you can skip this section.
+
+**On mihomo / sing-box / Clash you must add `persistent-keepalive: 25` yourself.** Their
+`wireguard` outbound does not inherit it, and the failure mode is deceptive:
+
+- The same target succeeds once in three tries
+- Errors like `dial tcp 10.9.0.3:xxxxx->1.2.3.4:443: context deadline exceeded`
+- Intermittent DNS timeouts inside the tunnel (`all DNS requests failed ... i/o timeout`)
+- Meanwhile the server looks healthy: handshakes, counters, `systemctl is-active` all fine
+
+The cause is CGNAT: the UDP mapping silently expires, packets coming back from the server
+are dropped, and WireGuard only re-handshakes when it has traffic — so every new connection
+waits for one.
+
+Two companions:
+
+- **Drop MTU to 1280** (`WG_MTU=1280`, or on the client side)
+- **In TUN mode, exclude the server IP**: `route-exclude-address: <SERVER_IP>/32`.
+  Otherwise the tunnel's own UDP to the server is captured by its own virtual interface and
+  loops — the tunnel never comes up and even SSH times out. The `/27` `/29` fragments that
+  appear in the routing table are normal: together they carve the server address out so it
+  leaves via the physical NIC
+
+**Never verify TUN with a browser** (it reads the system proxy, so you are testing the proxy
+path, not the tunnel):
+
+```bash
+curl --noproxy '*' https://www.google.com     # raw socket, ignores every proxy setting
+curl --noproxy '*' https://ipinfo.io/ip       # egress IP should equal the server IP
+curl --noproxy '*' https://www.baidu.com      # domestic traffic still direct
+```
+
+Two traps to avoid when debugging:
+
+- **Do not judge loss with `ping` to the tunnel address.** The userspace stack does not
+  answer ICMP; a measured "80% loss" is pure artefact
+- **Do not trust the handshake time alone.** A healthy handshake and a working data path
+  are separable facts
+
+## Reading the watchdog log
+
+```bash
+tail -20 /var/log/wg-watchdog.log
+```
+
+| What you see | Meaning |
+|---|---|
+| Repeated `L2 stalled peer ... clearing endpoint` while the client is actually online | Usually not the client — the path is being interfered with or dropping packets |
+| No L2 entries at all, yet `check` reports stalls | More likely client-side (NAT timeout, firewall blocking UDP) |
+| `L1 broken, repairing` | The interface or firewall rules really did drop; this is the self-heal working |
+
+After clearing a peer's endpoint the watchdog backs off 5/10/15… minutes (capped at 60),
+so a healthy box will not fill the log; dense entries are a signal about the path.
+Logrotate keeps four weekly files.
+
+## An honest note on speed and stability
+
+Measured: China Telecom home link → US East, WireGuard tunnel, 1 vCPU / 977 MB server.
+
+| Metric | Measured |
+|---|---|
+| Downstream peak | 9–10 Mbps (5–10 range) |
+| Upstream | 3.6 Mbps |
+| Tunnel RTT | 302 ms, mdev 2.8 ms, 0% loss |
+
+- **1080p just barely works** (1.2–1.9× headroom, not comfortable); 720p is smooth; 4K is not
+- **The "sluggish" feeling is RTT, not bandwidth**: at 300 ms a TLS handshake costs 600 ms,
+  so a 20-request page adds seconds to first paint. Same 10 Mbps with 50 ms RTT would feel
+  far better than more bandwidth at 300 ms
+- **Raising the rate limit does not help**: going from 1000 to 20000 made the same 50 MB
+  download slower (9.85 → 5.15 Mbps). The link is the bottleneck, so the default sits at
+  "just high enough not to be one"
+- **Do not hammer speed tests**: encrypted UDP at volume gets flagged. One session went from
+  usable to unusable in 16 minutes (15% cross-border loss). For long-term stability the
+  transport matters more than the parameters (TCP-obfuscated protocols; out of scope here)
 
 ## Change the port only, not the keys
 
