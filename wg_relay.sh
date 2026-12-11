@@ -52,6 +52,8 @@ need_root(){ [ "$(id -u)" -eq 0 ] || die "请用 root 运行"; }
 # 查 iptables -S 输出里是否含某段文本。
 # 注意：不能写成 `iptables -S X | grep -q ...` —— pipefail 下 grep -q 提前退出会让上游吃到 SIGPIPE，
 # 整条管道被判为失败，规则明明存在却报"缺失"。
+# 另一条实测经验：Debian 11 + iptables 1.8.7(nf_tables) 的 `-C` 命中时会把规则本身打到 stdout，
+# 所以所有 -C 探测都要 >/dev/null，否则体检输出里会混进一行规则。
 ipt_has(){
     local rules
     rules=$(iptables -S "$1" 2>/dev/null) || true
@@ -169,9 +171,9 @@ PrivateKey = $s1
 Address = ${WG_SUBNET}.1/24
 ListenPort = $port
 MTU = $WG_MTU
-PostUp = iptables -C FORWARD -i $WG_IF -j ACCEPT 2>/dev/null || iptables -A FORWARD -i $WG_IF -j ACCEPT
-PostUp = iptables -C FORWARD -o $WG_IF -j ACCEPT 2>/dev/null || iptables -A FORWARD -o $WG_IF -j ACCEPT
-PostUp = iptables -t nat -C POSTROUTING -s ${WG_SUBNET}.0/24 -o $eth -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${WG_SUBNET}.0/24 -o $eth -j MASQUERADE
+PostUp = iptables -C FORWARD -i $WG_IF -j ACCEPT >/dev/null 2>&1 || iptables -A FORWARD -i $WG_IF -j ACCEPT
+PostUp = iptables -C FORWARD -o $WG_IF -j ACCEPT >/dev/null 2>&1 || iptables -A FORWARD -o $WG_IF -j ACCEPT
+PostUp = iptables -t nat -C POSTROUTING -s ${WG_SUBNET}.0/24 -o $eth -j MASQUERADE >/dev/null 2>&1 || iptables -t nat -A POSTROUTING -s ${WG_SUBNET}.0/24 -o $eth -j MASQUERADE
 PostDown = iptables -D FORWARD -i $WG_IF -j ACCEPT 2>/dev/null || true
 PostDown = iptables -D FORWARD -o $WG_IF -j ACCEPT 2>/dev/null || true
 PostDown = iptables -t nat -D POSTROUTING -s ${WG_SUBNET}.0/24 -o $eth -j MASQUERADE 2>/dev/null || true
@@ -262,15 +264,15 @@ ensure_firewall(){
     port=$(read_port)
 
     # 中继必需：只放行已建立的连接 + 进出 wg0
-    iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+    iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1 \
         || iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT \
         || die "写入 FORWARD conntrack 规则失败"
-    iptables -C FORWARD -i "$WG_IF" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i "$WG_IF" -j ACCEPT
-    iptables -C FORWARD -o "$WG_IF" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -o "$WG_IF" -j ACCEPT
+    iptables -C FORWARD -i "$WG_IF" -j ACCEPT >/dev/null 2>&1 || iptables -I FORWARD 1 -i "$WG_IF" -j ACCEPT
+    iptables -C FORWARD -o "$WG_IF" -j ACCEPT >/dev/null 2>&1 || iptables -I FORWARD 1 -o "$WG_IF" -j ACCEPT
     # 默认拒绝转发，避免被当成开放代理
     iptables -P FORWARD DROP || die "设置 FORWARD 策略失败"
 
-    iptables -t nat -C POSTROUTING -s "${WG_SUBNET}.0/24" -o "$eth" -j MASQUERADE 2>/dev/null \
+    iptables -t nat -C POSTROUTING -s "${WG_SUBNET}.0/24" -o "$eth" -j MASQUERADE >/dev/null 2>&1 \
         || iptables -t nat -A POSTROUTING -s "${WG_SUBNET}.0/24" -o "$eth" -j MASQUERADE \
         || die "写入 NAT 规则失败"
 
@@ -360,8 +362,8 @@ log(){ printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
 fix=0
 ip link show "$IF" >/dev/null 2>&1 || fix=1
 ip -4 addr show "$IF" 2>/dev/null | grep "${SUBNET}\.1" >/dev/null || fix=1
-iptables -C FORWARD -i "$IF" -j ACCEPT 2>/dev/null || fix=1
-iptables -t nat -C POSTROUTING -s "${SUBNET}.0/24" -o "$ETH" -j MASQUERADE 2>/dev/null || fix=1
+iptables -C FORWARD -i "$IF" -j ACCEPT >/dev/null 2>&1 || fix=1
+iptables -t nat -C POSTROUTING -s "${SUBNET}.0/24" -o "$ETH" -j MASQUERADE >/dev/null 2>&1 || fix=1
 iptables -S FORWARD 2>/dev/null | grep '^-P FORWARD DROP' >/dev/null || fix=1
 iptables -S INPUT 2>/dev/null | grep -- "--hashlimit-name wg-limit" >/dev/null || fix=1
 
@@ -373,11 +375,11 @@ if [ "$fix" -eq 1 ]; then
         systemctl start "wg-quick@${IF}" 2>/dev/null || wg-quick up "$IF" 2>/dev/null
     fi
     sleep 2
-    iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
+    iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1 \
         || iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-    iptables -C FORWARD -i "$IF" -j ACCEPT 2>/dev/null || iptables -A FORWARD -i "$IF" -j ACCEPT
-    iptables -C FORWARD -o "$IF" -j ACCEPT 2>/dev/null || iptables -A FORWARD -o "$IF" -j ACCEPT
-    iptables -t nat -C POSTROUTING -s "${SUBNET}.0/24" -o "$ETH" -j MASQUERADE 2>/dev/null \
+    iptables -C FORWARD -i "$IF" -j ACCEPT >/dev/null 2>&1 || iptables -A FORWARD -i "$IF" -j ACCEPT
+    iptables -C FORWARD -o "$IF" -j ACCEPT >/dev/null 2>&1 || iptables -A FORWARD -o "$IF" -j ACCEPT
+    iptables -t nat -C POSTROUTING -s "${SUBNET}.0/24" -o "$ETH" -j MASQUERADE >/dev/null 2>&1 \
         || iptables -t nat -A POSTROUTING -s "${SUBNET}.0/24" -o "$ETH" -j MASQUERADE
     iptables -S FORWARD 2>/dev/null | grep '^-P FORWARD DROP' >/dev/null || iptables -P FORWARD DROP
     if ! iptables -S INPUT 2>/dev/null | grep -- "--hashlimit-name wg-limit" >/dev/null; then
@@ -529,7 +531,7 @@ cmd_check(){
     if ! has iptables; then
         echo "[FAIL] iptables 未安装，转发/NAT 无法配置（运行 repair 安装）"; fail=$((fail+1))
     else
-        if iptables -t nat -C POSTROUTING -s "${WG_SUBNET}.0/24" -o "$eth" -j MASQUERADE 2>/dev/null; then
+        if iptables -t nat -C POSTROUTING -s "${WG_SUBNET}.0/24" -o "$eth" -j MASQUERADE >/dev/null 2>&1; then
             ok "NAT 伪装规则就位（$eth）"
         else
             echo "[FAIL] NAT 规则缺失，客户端无法出网（运行 repair）"; fail=$((fail+1))
@@ -614,10 +616,19 @@ cmd_check(){
     fi
 
     # --- 5. 客户端配置 ---
+    local cpk nconf
+    cpk=$(wg pubkey < "${WG_CONF_DIR}/cprivatekey" 2>/dev/null || true)
+    nconf=$(ls "${WG_CONF_DIR}"/*.conf 2>/dev/null | grep -vc '/wg0\.conf$' || true)
     if [ -f "${WG_CONF_DIR}/client.conf" ]; then
-        ok "客户端配置存在（${WG_CONF_DIR}/client.conf）"
+        if [ -n "$cpk" ] && grep -q "PublicKey = $cpk" "$WG_CONF" 2>/dev/null; then
+            ok "客户端配置有效（${WG_CONF_DIR}/client.conf）"
+        else
+            warn "client.conf 存在，但服务端没有对应 peer —— 这份配置连不上（用 add 新建客户端）"; war=$((war+1))
+        fi
+    elif [ "${nconf:-0}" -gt 0 ]; then
+        ok "客户端配置 ${nconf} 份（没有默认 client.conf，正常）"
     else
-        warn "没有 client.conf，无法给客户端导入（运行 repair 生成）"; war=$((war+1))
+        warn "没有任何客户端配置，无法给客户端导入（运行 repair 或 add <名字>）"; war=$((war+1))
     fi
 
     # --- 6. 系统资源 ---
@@ -664,10 +675,18 @@ cmd_repair(){
     if [ ! -f "$WG_CONF" ]; then warn "配置缺失，正在初始化"; init_server_conf; fi
     chmod 700 "$WG_CONF_DIR"
     chmod 600 "$WG_CONF" "${WG_CONF_DIR}"/*key "${WG_CONF_DIR}"/*.conf 2>/dev/null || true
-    # 全新机器走 repair 也要拿到可导入的客户端配置，否则 add client 会撞重复 peer
+    # 全新机器走 repair 也要拿到可导入的客户端配置，否则 add client 会撞重复 peer。
+    # 但只有当默认客户端公钥确实是服务端的一个 peer 时才生成——否则生成的是连不上的死配置。
     if [ ! -f "${WG_CONF_DIR}/client.conf" ]; then
-        write_client_conf client >/dev/null
-        info "已生成 ${WG_CONF_DIR}/client.conf"
+        local cpk
+        cpk=$(wg pubkey < "${WG_CONF_DIR}/cprivatekey" 2>/dev/null || true)
+        if [ -n "$cpk" ] && grep -q "PublicKey = $cpk" "$WG_CONF" 2>/dev/null; then
+            write_client_conf client >/dev/null
+            info "已生成 ${WG_CONF_DIR}/client.conf"
+        else
+            warn "默认客户端密钥不在 wg0.conf 的 peer 里（那个 peer 被删过），跳过生成 client.conf"
+            warn "  要新客户端请用：wg-relay add <名字>"
+        fi
     fi
     ensure_running
     ensure_firewall

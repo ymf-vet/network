@@ -21,8 +21,8 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，961 行，幂等 |
-| `tests/run.sh` | 可复现测试，26 个用例，不需要 root、不需要真实 iptables |
+| `wg_relay.sh` | 全部功能，980 行，幂等 |
+| `tests/run.sh` | 可复现测试，30 个用例，不需要 root、不需要真实 iptables |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
 | `ROADMAP.md` | 演进备忘、设计判断依据、待办清单 |
@@ -347,7 +347,7 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 26 个用例，几十秒跑完
+bash tests/run.sh          # 30 个用例，几十秒跑完
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
 

@@ -68,6 +68,7 @@ reset_env(){
     export WG_SERVER_IP="203.0.113.10"
     unset WG_SKIP_PERSIST_INSTALL 2>/dev/null || true
     unset FAKE_REMOTE 2>/dev/null || true
+    unset C_VERBOSE 2>/dev/null || true
     mkdir -p "$WG_CONF_DIR" "$WG_BIN_DIR" "$WG_SYSTEMD_DIR" "$WG_SYSCTL_DIR" "$WG_LOG_DIR"
 }
 
@@ -79,7 +80,12 @@ iptables(){
     local op="${1:-}"; shift || true
     case "$op" in
         -C) local c="$1"; shift
-            grep -Fxq "$table|$c|$*" "$IPT_STATE" 2>/dev/null ;;
+            if grep -Fxq "$table|$c|$*" "$IPT_STATE" 2>/dev/null; then
+                # 真实世界里（Debian 11 + iptables 1.8.7 nf_tables）命中会把规则打到 stdout
+                [ "${C_VERBOSE:-0}" = "1" ] && printf 'MASQUERADE  all opt -- in * out eth0  %s.0/24  -> 0.0.0.0/0  \n' "-s ${WG_SUBNET}"
+                return 0
+            fi
+            return 1 ;;
         -A) local c="$1"; shift
             grep -Fxq "$table|$c|$*" "$IPT_STATE" 2>/dev/null \
                 || printf '%s\n' "$table|$c|$*" >> "$IPT_STATE" ;;
@@ -558,6 +564,54 @@ t_upgrade_rollback(){
     assert_contains "$(cat "$WG_BIN_DIR/wg-relay")" 'WG_VERSION="0.3"' "回滚后应恢复旧版"
 }
 
+t_check_silences_verbose_probe(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    C_VERBOSE=1; export C_VERBOSE     # 模拟 -C 命中时打印规则的 iptables 版本
+    local out
+    out=$( (cmd_check) 2>&1 )
+    assert_contains "$out" "NAT 伪装规则就位" "探测仍要能判对"
+    assert_not_contains "$out" "MASQUERADE  all" "-C 的回显不能漏进体检输出"
+}
+
+t_repair_skips_client_conf_without_peer(){
+    load
+    seed_server_conf
+    # 把默认客户端 peer 删掉，只留一个别的 peer（真机上就是这样：只剩 wanqiu）
+    sed -i '/^\[Peer\]$/,$d' "${WG_CONF_DIR}/wg0.conf"
+    printf '[Peer]\nPublicKey = PUBsomeoneelse\nAllowedIPs = 10.9.0.3/32\n' >> "${WG_CONF_DIR}/wg0.conf"
+    local out
+    out=$( (cmd_repair) 2>&1 )
+    assert_no_file "${WG_CONF_DIR}/client.conf" "没有对应 peer 时不能生成死配置"
+    assert_contains "$out" "跳过生成 client.conf" "要说明为什么跳过"
+    assert_contains "$out" "add <名字>" "并给出正确做法"
+}
+
+t_check_flags_stale_client_conf(){
+    load
+    seed_server_conf
+    # client.conf 指向的公钥不是服务端 peer
+    printf '[Interface]\nPrivateKey = PRIVclient\nAddress = 10.9.0.2/24\n' > "${WG_CONF_DIR}/client.conf"
+    sed -i 's/^PublicKey = .*/PublicKey = PUBsomeoneelse/' "${WG_CONF_DIR}/wg0.conf"
+    seed_healthy_firewall
+    local out
+    out=$( (cmd_check) 2>&1 )
+    assert_contains "$out" "没有对应 peer" "失效的 client.conf 必须报警"
+    assert_not_contains "$out" "客户端配置有效" "不能对死配置报 OK"
+}
+
+t_check_client_conf_count(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    printf '[Interface]\nPrivateKey = PRIVx\nAddress = 10.9.0.3/24\n' > "${WG_CONF_DIR}/wanqiu.conf"
+    local out
+    out=$( (cmd_check) 2>&1 )
+    assert_contains "$out" "客户端配置 1 份" "只有命名客户端时不该催着生成 client.conf"
+    assert_not_contains "$out" "没有任何客户端配置" "不能误报没有配置"
+}
+
 t_check_idle_label(){
     load
     seed_server_conf
@@ -571,13 +625,15 @@ t_check_idle_label(){
 # ---------------------------------------------------------------- 运行
 ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_p1_1_systemd_takeover t_p1_2_rate_default t_p1_2_rate_configurable t_p1_3_persist
-     t_p1_4_repair_makes_client_conf
+     t_p1_4_repair_makes_client_conf t_repair_skips_client_conf_without_peer
+     t_check_flags_stale_client_conf t_check_client_conf_count
      t_p2_1_watchdog_interpolation t_p2_3_forward_policy_parse t_p2_4_check_uses_stall_env
      t_p3_1_server_ip_without_curl t_help_exit_zero t_port_change_cleanup
      t_idempotent t_install_stops_before_start t_warn_goes_to_stderr
      t_upgrade_no_update t_upgrade_applies t_upgrade_refuses_when_unhealthy
      t_upgrade_rejects_bad_payload t_upgrade_no_network t_upgrade_rollback
-     t_watchdog_l1_repair t_watchdog_l2_backoff t_check_idle_label)
+     t_watchdog_l1_repair t_watchdog_l2_backoff t_check_silences_verbose_probe
+     t_check_idle_label)
 
 echo "AI-Wireguard 测试套件  (bash $BASH_VERSION)"
 echo "脚本：$SCRIPT"

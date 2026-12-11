@@ -33,8 +33,8 @@ wg-relay menu   interactive menu
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, 961 lines, idempotent |
-| `tests/run.sh` | Reproducible tests, 26 cases, no root and no real iptables needed |
+| `wg_relay.sh` | All functionality, 980 lines, idempotent |
+| `tests/run.sh` | Reproducible tests, 30 cases, no root and no real iptables needed |
 | `README.md` | Usage guide (Chinese) |
 | `README.en.md` | This file (English) |
 | `ROADMAP.md` | Evolution notes, design rationale, to-do list |
@@ -397,7 +397,7 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 26 cases, takes seconds
+bash tests/run.sh          # 30 cases, takes seconds
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
 
