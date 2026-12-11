@@ -67,6 +67,7 @@ reset_env(){
     export WG_DNS="1.1.1.1, 8.8.8.8"
     export WG_SERVER_IP="203.0.113.10"
     unset WG_SKIP_PERSIST_INSTALL 2>/dev/null || true
+    unset FAKE_REMOTE 2>/dev/null || true
     mkdir -p "$WG_CONF_DIR" "$WG_BIN_DIR" "$WG_SYSTEMD_DIR" "$WG_SYSCTL_DIR" "$WG_LOG_DIR"
 }
 
@@ -183,7 +184,16 @@ ip(){
 sysctl(){ printf 'sysctl %s\n' "$*" >> "$MOCK_LOG"; }
 apt-get(){ printf 'apt-get %s\n' "$*" >> "$MOCK_LOG"; }
 yum(){ printf 'yum %s\n' "$*" >> "$MOCK_LOG"; }
-curl(){ printf 'curl %s\n' "$*" >> "$MOCK_LOG"; return 1; }
+curl(){
+    printf 'curl %s\n' "$*" >> "$MOCK_LOG"
+    [ -n "${FAKE_REMOTE:-}" ] && [ -f "${FAKE_REMOTE:-}" ] || return 1
+    local out="" prev=""
+    for a in "$@"; do
+        [ "$prev" = "-o" ] && out="$a"
+        prev="$a"
+    done
+    if [ -n "$out" ]; then cp "$FAKE_REMOTE" "$out"; else cat "$FAKE_REMOTE"; fi
+}
 qrencode(){ printf 'QR\n'; }
 netfilter-persistent(){ printf 'netfilter-persistent %s\n' "$*" >> "$MOCK_LOG"; }
 debconf-set-selections(){ :; }
@@ -457,6 +467,97 @@ t_warn_goes_to_stderr(){
     assert_contains "$cap" "hello" "warn 应写 stderr"
 }
 
+fake_remote(){   # $1=版本 $2=repair 的退出码；输出一个"像样的"远端脚本路径
+    local f="$T/remote.sh" i
+    {
+        echo '#!/usr/bin/env bash'
+        printf 'WG_VERSION="%s"\n' "$1"
+        printf 'case "${1:-}" in repair) exit %s ;; esac\n' "${2:-0}"
+        echo 'exit 0'
+        for i in $(seq 1 300); do echo "# padding $i ---------------------------------------------"; done
+    } > "$f"
+    echo "$f"
+}
+
+t_upgrade_no_update(){
+    load
+    seed_server_conf
+    FAKE_REMOTE=$(fake_remote 0.3); export FAKE_REMOTE
+    local out rc
+    out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "已是最新时应正常返回"
+    assert_contains "$out" "已是最新" "要明确告诉用户没有更新"
+    assert_no_file "$WG_BIN_DIR/wg-relay" "没有更新就不该碰任何文件"
+    assert_contains "$out" "未做任何改动" "要说明没动系统"
+}
+
+t_upgrade_applies(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    cp "$SCRIPT" "$WG_BIN_DIR/wg-relay"     # 模拟已安装的旧版
+    FAKE_REMOTE=$(fake_remote 9.9 0); export FAKE_REMOTE
+    local out rc
+    out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "诊断通过时应升级成功"
+    assert_file "$WG_BIN_DIR/wg-relay" "应替换成新脚本"
+    assert_contains "$(cat "$WG_BIN_DIR/wg-relay" 2>/dev/null)" 'WG_VERSION="9.9"' "装上的必须是新版本"
+    assert_file "$WG_BIN_DIR/wg-relay.bak-0.3" "旧版要留备份"
+}
+
+t_upgrade_refuses_when_unhealthy(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    # 抽掉 NAT 规则：环境是坏的，不允许在坏环境上叠新版
+    grep -v 'MASQUERADE' "$IPT_STATE" > "$IPT_STATE.n"; mv "$IPT_STATE.n" "$IPT_STATE"
+    FAKE_REMOTE=$(fake_remote 9.9 0); export FAKE_REMOTE
+    local out rc
+    out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "体检有 FAIL 时必须拒绝升级"
+    assert_contains "$out" "未做任何改动" "拒绝时要说明系统没被动过"
+    assert_no_file "$WG_BIN_DIR/wg-relay" "拒绝时不能留下任何文件"
+}
+
+t_upgrade_rejects_bad_payload(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    local f="$T/bad.sh" i
+    { echo 'WG_VERSION="9.9"'; echo 'if then fi ('; for i in $(seq 1 300); do echo "# pad $i"; done; } > "$f"
+    FAKE_REMOTE="$f"; export FAKE_REMOTE
+    local out rc
+    out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "语法不通过的脚本必须拒绝"
+    assert_no_file "$WG_BIN_DIR/wg-relay" "拒绝时不能安装"
+}
+
+t_upgrade_no_network(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    unset FAKE_REMOTE
+    local out rc
+    out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "取不到远端应失败返回"
+    assert_contains "$out" "取不到远端" "要说清是网络问题"
+    assert_contains "$out" "手工升级" "并给出替代路径"
+    assert_no_file "$WG_BIN_DIR/wg-relay" "不能动任何文件"
+}
+
+t_upgrade_rollback(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    cp "$SCRIPT" "$WG_BIN_DIR/wg-relay"     # 模拟已安装的旧版
+    FAKE_REMOTE=$(fake_remote 9.9 1); export FAKE_REMOTE   # 新版 repair 会失败
+    local out rc
+    out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "新版 repair 失败时应报错"
+    assert_contains "$out" "已回滚" "要明确说已回滚"
+    assert_contains "$(cat "$WG_BIN_DIR/wg-relay")" 'WG_VERSION="0.3"' "回滚后应恢复旧版"
+}
+
 t_check_idle_label(){
     load
     seed_server_conf
@@ -474,6 +575,8 @@ ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_p2_1_watchdog_interpolation t_p2_3_forward_policy_parse t_p2_4_check_uses_stall_env
      t_p3_1_server_ip_without_curl t_help_exit_zero t_port_change_cleanup
      t_idempotent t_install_stops_before_start t_warn_goes_to_stderr
+     t_upgrade_no_update t_upgrade_applies t_upgrade_refuses_when_unhealthy
+     t_upgrade_rejects_bad_payload t_upgrade_no_network t_upgrade_rollback
      t_watchdog_l1_repair t_watchdog_l2_backoff t_check_idle_label)
 
 echo "AI-Wireguard 测试套件  (bash $BASH_VERSION)"

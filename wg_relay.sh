@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # AI-Wireguard — WireGuard 中继标准包，单文件自足，幂等
 # 版本：0.3  （开源，MIT 许可；详见 LICENSE）
-# 子命令：repair 修复 / install 重装 / add·rm·qr·list 用户管理 / check 体检 / status 原始状态 / watchdog 看门狗 / help 帮助 / menu 菜单
+# 子命令：repair 修复 / install 重装 / upgrade 自升级 / add·rm·qr·list 用户管理
+#         check 体检 / status 原始状态 / watchdog 看门狗 / help 帮助 / menu 菜单
 # 看门狗两层：L1 接口与防火墙自愈；L2 peer 握手停滞检测（清 endpoint 触发重协商）
-# 用法：wg_relay.sh [repair|install|add NAME|rm NAME|qr NAME|list|check|status|watchdog|help|menu]
+# 用法：wg_relay.sh [repair|install|upgrade [--check|--yes]|add NAME|rm NAME|qr NAME|list|check|status|watchdog|help|menu]
 # 环境变量：WG_SERVER_IP 公网 IP / WG_STALL_SEC 停滞阈值(180) / WG_RATE 限速包速率(1000)
 #           WG_DNS 客户端 DNS / WG_MTU 隧道 MTU(1420) / WG_SUBNET / WG_IF / WG_CONF_DIR
+#           WG_UPDATE_URL 自升级检查地址
 
 set -uo pipefail
 umask 077
@@ -33,6 +35,7 @@ WG_RULES="${WG_RULES:-/etc/iptables/rules.v4}"
 WG_WATCHDOG="${WG_BIN_DIR}/wg-watchdog.sh"
 WG_WATCHLOG="${WG_LOG_DIR}/wg-watchdog.log"
 WG_L2_STATE="${WG_L2_STATE:-/run/wg-watchdog.l2}"
+WG_UPDATE_URL="${WG_UPDATE_URL:-https://raw.githubusercontent.com/ymf-vet/network/main/wg_relay.sh}"
 
 info(){ echo "[INFO] $*"; }
 ok(){   echo "[ OK ] $*"; }
@@ -774,6 +777,9 @@ wg-relay (AI-Wireguard) $WG_VERSION — WireGuard 中继标准包（单文件，
   check            完整体检，只读，排障第一步
   repair           检查并修复，幂等，不动密钥和端口
   install          重装，会换密钥和端口（需输入 YES）
+  upgrade          检查更新；有更新先诊断环境，健康才升级，否则不动
+  upgrade --check  只检查不升级（退出码 10 = 有可用更新）
+  upgrade --yes    非交互升级（给定时任务用；诊断不过仍然拒绝）
   add NAME         添加客户端，打印配置与二维码
   rm NAME          删除客户端
   qr NAME          显示客户端二维码
@@ -792,12 +798,111 @@ wg-relay (AI-Wireguard) $WG_VERSION — WireGuard 中继标准包（单文件，
   WG_MTU=1420                隧道 MTU
   WG_SUBNET=10.9.0           内网前缀（改成 10.77.0 之类也安全）
   WG_IF=wg0                  接口名
+  WG_UPDATE_URL=<url>        自升级检查地址（默认指向 GitHub 仓库）
 
 典型用法:
   wg-relay check            先只读体检
   wg-relay repair           再修复
+  wg-relay upgrade          看看有没有新版，有就先诊断再升
   WG_SERVER_IP=1.2.3.4 wg-relay add phone
 EOS
+}
+
+# ---------------------------------------------------------------- 自升级
+# 设计原则：诊断不过就一行代码都不改。宁可停在旧版，也不要升到一半。
+ver_gt(){   # $1 > $2 ？
+    [ "$1" = "$2" ] && return 1
+    [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]
+}
+
+remote_fetch(){   # $1 = 输出文件；成功 0
+    has curl || { warn "没有 curl，无法检查更新（可手工传脚本升级）"; return 1; }
+    curl -fsSL --max-time 20 "$WG_UPDATE_URL" -o "$1" 2>/dev/null || return 1
+    [ -s "$1" ]
+}
+
+remote_version(){ grep -m1 '^WG_VERSION=' "$1" 2>/dev/null | cut -d'"' -f2; }
+
+preflight_upgrade(){   # $1 = 新脚本；0 = 可以升，非 0 = 拒绝
+    local new="$1" f=0 avail
+    has systemctl || { warn "诊断：没有 systemd，无法安全重启服务"; f=1; }
+    has iptables  || { warn "诊断：iptables 缺失，先跑 repair 装好再升级"; f=1; }
+    avail=$(df -P / 2>/dev/null | awk 'NR==2{print $4}')
+    if [ "${avail:-0}" -lt 65536 ]; then warn "诊断：磁盘可用不足 64MB"; f=1; fi
+
+    # 先看下载的东西像不像话，再动系统
+    bash -n "$new" 2>/dev/null || { warn "诊断：下载的脚本语法不通过"; f=1; }
+    grep -q '^WG_VERSION=' "$new" 2>/dev/null || { warn "诊断：下载的内容不像 wg_relay.sh"; f=1; }
+    if [ "$(wc -c < "$new" 2>/dev/null || echo 0)" -lt 8000 ]; then warn "诊断：下载体积异常"; f=1; fi
+
+    # 最后看当前环境健不健康：有 FAIL 就不升，避免在坏环境上叠一层新变量
+    if ! cmd_check >/dev/null 2>&1; then
+        warn "诊断：当前体检有 FAIL 项，先把问题修掉再升级（跑 wg-relay check 看详情）"
+        f=1
+    fi
+    return "$f"
+}
+
+cmd_upgrade(){
+    need_root
+    local mode="${1:-ask}" tmp cur new target bak
+    target="${WG_BIN_DIR}/wg-relay"
+    info "检查更新：$WG_UPDATE_URL"
+    tmp=$(mktemp) || die "无法创建临时文件"
+    if ! remote_fetch "$tmp"; then
+        rm -f "$tmp"
+        warn "取不到远端脚本（国内服务器连不上 GitHub 很常见）"
+        warn "手工升级：按 README「部署」方式二把新脚本传到 $target，再跑 repair"
+        return 1
+    fi
+    cur="$WG_VERSION"; new=$(remote_version "$tmp")
+    if [ -z "$new" ]; then rm -f "$tmp"; die "远端脚本里读不到版本号，拒绝升级"; fi
+
+    if [ "$new" = "$cur" ]; then
+        rm -f "$tmp"
+        ok "已是最新版本 $cur，未做任何改动"
+        return 0
+    fi
+    if ! ver_gt "$new" "$cur"; then
+        rm -f "$tmp"
+        warn "本地 $cur 比仓库 $new 新（可能正在开发），不升级"
+        return 0
+    fi
+
+    info "发现新版本：$cur → $new"
+    if [ "$mode" = "check" ]; then rm -f "$tmp"; return 10; fi
+    if [ "$mode" != "yes" ]; then
+        local a
+        read -r -p "升级到 $new？(YES) " a
+        [ "$a" = "YES" ] || { rm -f "$tmp"; die "已取消"; }
+    fi
+
+    info "升级前诊断环境（不改任何东西）..."
+    if ! preflight_upgrade "$tmp"; then
+        rm -f "$tmp"
+        die "检测到 $new，但当前环境不适合升级，未做任何改动。修好上面的问题后再跑 wg-relay upgrade"
+    fi
+    ok "诊断通过"
+
+    bak="${target}.bak-${cur}"
+    [ -f "$target" ] && cp -a "$target" "$bak" 2>/dev/null || true
+    cp "$tmp" "${target}.new" || { rm -f "$tmp"; die "写入 ${target}.new 失败"; }
+    chmod 755 "${target}.new"
+    mv "${target}.new" "$target" || { rm -f "$tmp"; die "替换 $target 失败"; }
+    rm -f "$tmp"
+    ok "已更新到 $new（旧版备份：${bak}）"
+
+    if ! "$target" repair; then
+        warn "新版 repair 失败，回滚到 $cur"
+        if [ -f "$bak" ]; then
+            cp -a "$bak" "$target"
+            "$target" repair >/dev/null 2>&1 || warn "回滚后 repair 仍失败，请手工检查"
+        else
+            warn "没有旧版备份（升级前 $target 不存在），请手工恢复"
+        fi
+        die "升级失败，已回滚"
+    fi
+    ok "升级完成：$cur → $new"
 }
 
 cmd_menu(){
@@ -812,6 +917,7 @@ cmd_menu(){
         echo " 6) 删除用户"
         echo " 7) 完整体检（推荐排障第一步）"
         echo " 8) 查看原始状态"
+        echo " 9) 检查更新（有更新先诊断再升级）"
         echo " 0) 退出"
         read -r -p "请选择: " n
         case "$n" in
@@ -823,6 +929,7 @@ cmd_menu(){
             6) read -r -p "用户名: " u; cmd_rm "$u" ;;
             7) cmd_check ;;
             8) status ;;
+            9) cmd_upgrade ask ;;
             0) exit 0 ;;
             *) echo "无效选择" ;;
         esac
@@ -833,6 +940,12 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-menu}" in
         repair|fix)   cmd_repair ;;
         install)      cmd_install ;;
+        upgrade)
+            case "${2:-ask}" in
+                --check|check) cmd_upgrade check ;;
+                --yes|-y)      cmd_upgrade yes ;;
+                *)             cmd_upgrade ask ;;
+            esac ;;
         add)          cmd_add "${2:-}" ;;
         rm|remove)    cmd_rm "${2:-}" ;;
         qr)           cmd_qr "${2:-client}" ;;

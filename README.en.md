@@ -5,7 +5,8 @@
 
 What changed in 0.3: an external field test on a fresh Debian 11 minimal image
 found 2 P0 defects — the script printed `[ OK ]` while the firewall did nothing.
-0.3 fixes those two plus 4 P1s, and adds a reproducible test suite.
+0.3 fixes those two plus 4 P1s, adds a reproducible test suite, and adds
+`upgrade` (diagnose first; when diagnosis fails it changes nothing).
 
 What changed in 0.2: deployment has two paths — the recommended one pulls the
 script directly on the server, with a local-relay fallback for the case where
@@ -32,8 +33,8 @@ wg-relay menu   interactive menu
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, 848 lines, idempotent |
-| `tests/run.sh` | Reproducible tests, 20 cases, no root and no real iptables needed |
+| `wg_relay.sh` | All functionality, 961 lines, idempotent |
+| `tests/run.sh` | Reproducible tests, 26 cases, no root and no real iptables needed |
 | `README.md` | Usage guide (Chinese) |
 | `README.en.md` | This file (English) |
 | `ROADMAP.md` | Evolution notes, design rationale, to-do list |
@@ -126,6 +127,8 @@ produces a `client.conf` you can import right away.
 |---|---|
 | `wg-relay check` | **Health check — first step in troubleshooting.** Verdicts on interface / firewall / persistence / peer sessions / resources |
 | `wg-relay repair` | Repair. Idempotent, safe to rerun; never touches keys or ports |
+| `wg-relay upgrade` | **Self-upgrade.** Diagnoses the environment first; upgrades only when healthy, otherwise touches nothing |
+| `wg-relay upgrade --check` | Check only; exit code 10 when an update is available |
 | `wg-relay install` | Reinstall. **Rotates keys and port**, requires typing YES |
 | `wg-relay add NAME` | Add a client, auto-assign IP, print config and QR code |
 | `wg-relay rm NAME` | Remove a client |
@@ -156,6 +159,52 @@ All optional.
 | `WG_MTU` | `1420` | Tunnel MTU. Drop to 1280 for TUN-style clients (mihomo/sing-box) |
 | `WG_SUBNET` | `10.9.0` | Internal prefix; the watchdog follows it |
 | `WG_IF` | `wg0` | Interface name |
+| `WG_UPDATE_URL` | GitHub raw URL | Where `upgrade` looks for a new version; point it at your own mirror if needed |
+
+## Self-upgrade
+
+```bash
+wg-relay upgrade            # check → diagnose → confirm → upgrade → verify
+wg-relay upgrade --check    # check only (exit 10 when an update exists; cron-friendly)
+wg-relay upgrade --yes      # non-interactive, for timers; still refuses when diagnosis fails
+```
+
+Diagnose first, change later. Any failed gate stops the whole thing:
+
+1. Remote unreachable (common for mainland-China servers) → error with a manual path, nothing touched
+2. Same version → `already up to date, nothing changed`
+3. Local newer than remote (mid-development) → never downgrades
+4. **Environment diagnosis**: systemd and iptables present, disk space, `bash -n` on the
+   download, plausible file size, and **whether the current health check has any FAIL**
+5. All green → back up the old binary to `wg-relay.bak-<old version>` → replace → `repair` → `check`
+6. `repair` fails → **automatic rollback** to the backup, then `repair` again
+
+Gate 4 refusing on a FAIL is deliberate: stacking a new version on a broken environment
+turns one problem into two. So this output is normal and intended — **update found, but
+not upgradable right now**:
+
+```
+[INFO] 发现新版本：0.3 → 0.4
+[INFO] 升级前诊断环境（不改任何东西）...
+[WARN] 诊断：当前体检有 FAIL 项，先把问题修掉再升级（跑 wg-relay check 看详情）
+[FAIL] 检测到 0.4，但当前环境不适合升级，未做任何改动。修好上面的问题后再跑 wg-relay upgrade
+```
+
+**No timer is installed by default.** Automatically pulling code off the network and
+installing it as root is the single action in this project most likely to leave you
+unable to connect. If you want it automated, the recipe is yours to write:
+
+```ini
+# /etc/systemd/system/wg-relay-upgrade-check.service
+[Unit]
+Description=Check for wg-relay updates
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wg-relay upgrade --check
+```
+
+Swap `--check` for `--yes` to auto-upgrade — **think before you do**: from then on,
+changes to the script no longer pass through your confirmation.
 
 ## What's Built In
 
@@ -212,6 +261,7 @@ not missing features but **invisible failure**: `set -uo pipefail` without `-e`,
 | P3 | `server_ip` needed curl, absent from minimal images | Uses `ip route get` first; curl is only an enhancement |
 | P3 | `backup` died when `/etc/wireguard` did not exist | Skipped when absent |
 | P3 | No `help` subcommand; `[ -- ]` read like a fault | `help` exits 0 and lists env vars; the label is now `[IDLE]` |
+| new | No way to know a newer version exists; manual pscp is error-prone | `upgrade`: check → diagnose → upgrade only when healthy → roll back on failure; no timer by default |
 
 The fix also uncovered a trap of my own making: under `set -o pipefail`,
 `iptables -S | grep -q` makes the upstream get SIGPIPE when `grep -q` exits
@@ -263,16 +313,17 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 20 cases, takes seconds
+bash tests/run.sh          # 26 cases, takes seconds
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
 
-Nothing touches the real system: `iptables`/`wg`/`systemctl`/`ip`/`apt-get` are
+Nothing touches the real system: `iptables`/`wg`/`systemctl`/`ip`/`apt-get`/`curl` are
 replaced by mocks that record calls and keep state files, so it runs as a normal
 user and even under Git Bash on Windows. The assertions target **behaviour**:
 missing iptables must fail loudly, `install` must enable forwarding first, two
-`repair` runs must produce an identical rule set, and the watchdog must not act
-twice on the same peer within minutes.
+`repair` runs must produce an identical rule set, the watchdog must not act twice
+on the same peer within minutes, and **an upgrade must leave every file untouched
+when the health check has a FAIL**.
 
 ## Why under ymf-vet?
 

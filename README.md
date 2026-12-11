@@ -21,8 +21,8 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，848 行，幂等 |
-| `tests/run.sh` | 可复现测试，20 个用例，不需要 root、不需要真实 iptables |
+| `wg_relay.sh` | 全部功能，961 行，幂等 |
+| `tests/run.sh` | 可复现测试，26 个用例，不需要 root、不需要真实 iptables |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
 | `ROADMAP.md` | 演进备忘、设计判断依据、待办清单 |
@@ -34,7 +34,8 @@ wg-relay menu  交互菜单
 先把能用的东西放出来，已知限制如实列在下面，后续按使用反馈演进。
 
 **0.3 相对 0.2**：一次外部实测（全新 Debian 11 最小镜像）暴露了 2 个 P0 —— 脚本打印 `[ OK ]`
-但功能实际没生效。0.3 把这两条和 4 条 P1 全部修掉，并补上了可复现的测试用例。
+但功能实际没生效。0.3 把这两条和 4 条 P1 全部修掉，补上了可复现的测试用例，
+并加了 `upgrade` 自升级（先诊断再动手，诊断不过一行代码都不改）。
 明细见下方「0.3 修了什么」。
 
 **0.2 相对 0.1**：部署改为两条路径——推荐服务器直接拉取，另保留"本地能访问 GitHub 但服务器连不上"时的中转方式。
@@ -104,6 +105,8 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 |---|---|
 | `wg-relay check` | **体检，排障第一步**。接口/防火墙/持久化/peer 会话/资源逐项下结论 |
 | `wg-relay repair` | 修复。幂等，可反复跑，不动密钥和端口 |
+| `wg-relay upgrade` | **自升级**。有更新先诊断环境，健康才升，否则一行代码都不改 |
+| `wg-relay upgrade --check` | 只检查不升级，有可用更新时退出码 10 |
 | `wg-relay install` | 重装。**会换密钥和端口**，需输入 YES 确认 |
 | `wg-relay add NAME` | 加用户，自动分配 IP，打印配置和二维码 |
 | `wg-relay rm NAME` | 删用户 |
@@ -133,6 +136,50 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | `WG_MTU` | `1420` | 隧道 MTU。走 TUN 类客户端（mihomo/sing-box）时可降到 1280 |
 | `WG_SUBNET` | `10.9.0` | 内网前缀，改看门狗会跟着改 |
 | `WG_IF` | `wg0` | 接口名 |
+| `WG_UPDATE_URL` | GitHub 仓库 raw 地址 | 自升级检查地址。私有部署可指向自己的镜像 |
+
+## 自升级
+
+```bash
+wg-relay upgrade            # 交互式：检查 → 诊断 → 确认 → 升级 → 自检
+wg-relay upgrade --check    # 只检查（退出码 10 表示有更新，可放进 cron 做提醒）
+wg-relay upgrade --yes      # 非交互，给定时任务用；诊断不过照样拒绝
+```
+
+流程是**先诊断再动手**，任何一步不过就停：
+
+1. 取不到远端（国内服务器连不上 GitHub 很常见）→ 报错并给出手工路径，不动系统
+2. 版本相同 → `已是最新版本 x.y，未做任何改动`
+3. 本地比仓库新（在开发中）→ 不降级
+4. **环境诊断**：systemd / iptables 在不在、磁盘够不够、下载内容 `bash -n` 过不过、
+   体积像不像话、以及**当前体检有没有 FAIL**
+5. 诊断通过 → 备份旧版到 `wg-relay.bak-<旧版本>` → 替换 → 跑 `repair` → 输出 `check`
+6. `repair` 失败 → **自动回滚**到备份并再跑一次 `repair`
+
+第 4 步里"体检有 FAIL 就不升"是刻意的：在坏环境上叠新版本，只会让排查变成两件事。
+所以你会看到这种输出——**检测到更新，但当前不适合升级**：
+
+```
+[INFO] 发现新版本：0.3 → 0.4
+[INFO] 升级前诊断环境（不改任何东西）...
+[WARN] 诊断：当前体检有 FAIL 项，先把问题修掉再升级（跑 wg-relay check 看详情）
+[FAIL] 检测到 0.4，但当前环境不适合升级，未做任何改动。修好上面的问题后再跑 wg-relay upgrade
+```
+
+**默认不装定时器。** 定时把网络上的代码以 root 身份装进机器，是这个项目里最接近
+"让用户某天突然连不上"的动作。想自动跑的话自己加，配方如下（周检，只提醒不升级）：
+
+```ini
+# /etc/systemd/system/wg-relay-upgrade-check.service
+[Unit]
+Description=Check for wg-relay updates
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wg-relay upgrade --check
+```
+
+把 `--check` 换成 `--yes` 就是自动升级——**这一步请自己想清楚再决定**，
+它意味着以后脚本的变更不再经过你的确认。
 
 ## 内置了什么
 
@@ -178,6 +225,7 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | P3 | `server_ip` 依赖 curl，而最小镜像没有 curl | 先用 `ip route get` 反查源地址，curl 只作增强 |
 | P3 | `backup` 在 `/etc/wireguard` 不存在时直接退出 | 目录不存在就跳过 |
 | P3 | 无 `help` 子命令；`[ -- ]` 易被误读为故障 | `help` 返回 0 并列出环境变量；改标 `[IDLE]` |
+| 新增 | 装完就不知道有没有新版，手工 pscp 又容易出错 | `upgrade`：检查 → 诊断 → 健康才升 → 失败回滚；默认不装定时器 |
 
 修的过程中还发现一个**自己写出来的坑**：`set -o pipefail` 下 `iptables -S | grep -q` 会因为
 `grep -q` 提前退出让上游吃到 SIGPIPE，整条管道被判失败——规则明明在也会报"缺失"，
@@ -224,14 +272,15 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 20 个用例，几十秒跑完
+bash tests/run.sh          # 26 个用例，几十秒跑完
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
 
-测试不碰真实系统：`iptables`/`wg`/`systemctl`/`ip`/`apt-get` 全部被替换成
+测试不碰真实系统：`iptables`/`wg`/`systemctl`/`ip`/`apt-get`/`curl` 全部被替换成
 "记录调用 + 维护状态文件"的 mock，所以普通用户身份、Windows 的 Git Bash 里都能跑。
 覆盖的是**行为**而不是实现：缺 iptables 必须失败退出、`install` 必须先开转发、
-重复 `repair` 规则集必须完全一致、看门狗三分钟内不能对同一 peer 动作两次。
+重复 `repair` 规则集必须完全一致、看门狗三分钟内不能对同一 peer 动作两次、
+**自升级在体检有 FAIL 时必须一行代码都不改**。
 
 ## 为什么在 ymf-vet 名下
 
