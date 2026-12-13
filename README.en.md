@@ -1,7 +1,16 @@
 # AI-Wireguard · WireGuard Relay Kit
 
-**Version 0.3** · Open source (MIT license, see [LICENSE](LICENSE)).
+**Version 0.3.2** · Open source (MIT license, see [LICENSE](LICENSE)).
 [中文文档](README.md)
+
+What changed in 0.3.2: two field reports (a Debian 11 test report and a RHEL 8 /
+Rocky 8.4 deployment report) are now in the code instead of living as `sed` edits
+on one server. Two real defects fixed: `rp_filter=1` (strict mode silently drops
+WireGuard return packets as martians) and reliance on `iptables-persistent`
+(nonexistent on RHEL, so rules vanished on reboot → clients lost network).
+RHEL family is now handled automatically — package names, `kmod-wireguard`,
+ELRepo setup, module autoload. Tests went from 33 to 44 and no longer hardcode
+the version. `check --json` was added for machine-readable diagnostics.
 
 What changed in 0.3: an external field test on a fresh Debian 11 minimal image
 found 2 P0 defects — the script printed `[ OK ]` while the firewall did nothing.
@@ -33,8 +42,9 @@ wg-relay menu   interactive menu
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, 995 lines, idempotent |
-| `tests/run.sh` | Reproducible tests, 33 cases, no root and no real iptables needed |
+| `wg_relay.sh` | All functionality, ~1450 lines, idempotent |
+| `tests/run.sh` | Reproducible tests, 60 cases, no root and no real iptables needed |
+| `tests/server-selftest.sh` | Server self-test: exercises the batch logic on a real server with temporary configs, auto-restores; run it before generating real configs |
 | `README.md` | Usage guide (Chinese) |
 | `README.en.md` | This file (English) |
 | `ROADMAP.md` | Evolution notes, design rationale, to-do list |
@@ -42,17 +52,19 @@ wg-relay menu   interactive menu
 
 ## Status & Evolution
 
-**Version 0.3 (open source)** — feature complete, production-ready for a single
+**Version 0.3.2** — feature complete, production-ready for a single
 machine. Open source software does not have to be perfect before release: ship
 what works, state the known limits honestly, and evolve from user feedback.
 
 Known limitations:
-- Verified on **Ubuntu 18.04 + legacy iptables** and **Debian 11 + nf_tables**
-  (`hashlimit`, idempotent `-C` checks, and `wg syncconf` all behave). RHEL-family
-  systems are unverified; Alpine/BusyBox are incompatible (uses process
-  substitution, bash 4+, iproute2).
-- Not shellcheck-clean (no shellcheck available in the dev environment; unverified,
-  not known-broken).
+- Verified on **Ubuntu 18.04 + legacy iptables**, **Debian 11 + nf_tables**, and
+  **Rocky Linux 8.4 / RHEL 8 + firewalld** (`hashlimit`, idempotent `-C` checks,
+  and `wg syncconf` all behave). RHEL 9 not separately tested (5.14 has WireGuard
+  built in, so it should be simpler than 8). Alpine/BusyBox are incompatible
+  (uses process substitution, bash 4+, iproute2).
+- shellcheck reports zero warnings, but this is a **suppression baseline**: 14
+  warnings are disabled in place with a stated reason. It means every warning was
+  reviewed, not that the code was restructured.
 - The test suite is mock-level: it validates script logic and rule contents, not
   real kernel forwarding or a real systemd start.
 - The default subnet is `10.9.0.0/24` (254 clients) — sized for a relay, not
@@ -195,7 +207,7 @@ not upgradable right now**:
 [FAIL] 检测到 0.4，但当前环境不适合升级，未做任何改动。修好上面的问题后再跑 wg-relay upgrade
 ```
 
-**Which build is installed?** `wg-relay version` prints `0.3 (build 2026-12-12)`, and the
+**Which build is installed?** `wg-relay version` prints `0.3.2 (build 2026-12-13)`, and the
 first line of `check` carries the same stamp. When one version number has been patched
 several times, that line is how you tell your copy from the server's.
 
@@ -254,6 +266,51 @@ changes to the script no longer pass through your confirmation.
 
 **What self-healing never touches**: keys, port, client configs. Rerunning
 `repair` will not invalidate the config on your phone.
+
+## What 0.3.2 Fixed
+
+Two field reports are now in the code: the Debian 11 test report (harness defect,
+shellcheck baseline) and the RHEL 8 / Rocky 8.4 deployment report (platform gaps,
+two real defects). The policy here is simple — **a report is only fixed when it is
+in the code**; a `sed` edit on one live box does not count.
+
+### Two real defects (distribution-independent)
+
+| Severity | Problem | Now |
+|---|---|---|
+| P0 | `rp_filter` hardcoded to `1` (strict). WireGuard uses asymmetric routing — return packets arrive on `wg0` with public source addresses, the kernel calls them martians and drops them. Symptom: tunnel builds, traffic is intermittent, `dmesg` floods with `martian source`. Found on RHEL 8 | Defaults to `2` (loose), exposed as `WG_RP_FILTER`; `ensure_sysctl` reads `/proc` back to confirm; `check` FAILs when rp_filter is not 2 |
+| P0 | Persistence relied on `iptables-persistent`, which RHEL does not have. The script only warned — so **after a reboot NAT/FORWARD were gone and every client lost network** | New `wg-relay-boot.service` (oneshot, runs idempotent `repair` at boot), generated and enabled by `repair`/`install`; `check` upgraded "not persisted" from WARN to FAIL |
+
+### RHEL family now works out of the box (was "unverified")
+
+| Problem | Now |
+|---|---|
+| Different package names: RHEL needs `wireguard-tools`, not `wireguard`; `qrencode` lives in EPEL | A separate name mapping when `dnf`/`yum` is detected — Debian names are no longer forced onto RPM systems |
+| No WireGuard kernel module (RHEL 8 is pinned to 4.18; WireGuard landed in 5.6), `wg-quick up` fails with `Unknown device type` | `ensure_kmod`: try `modprobe` first, install `kmod-wireguard` from ELRepo only if that fails; then write `/etc/modules-load.d/wireguard.conf` so it loads on boot |
+| ELRepo `mirrorlist` times out from China; the GPG import prompt makes `yum` hang silently with an empty log | `ensure_rhel_repo` installs the repo, switches to a direct `baseurl`, and imports the key before installing |
+| `firewall-cmd --reload` wipes the iptables rules the script wrote — up to 2 minutes of outage until the watchdog runs | `check` warns explicitly when firewalld is running; `persist_firewall` no longer pushes `iptables-persistent` on firewalld systems |
+| `$(uname -r)` in a hint string was expanded too early | Fixed in `ensure_kmod` |
+
+### Harness defect (DEF-01, S2)
+
+`t_p0_1_missing_iptables` used `unset -f iptables` to fake "iptables is not installed",
+which only holds on a machine that has no iptables. Run on a real server, the
+script-under-test invoked the **real iptables** and rewrote the host's INPUT rate-limit
+rule to the test port — the test polluted a production firewall.
+
+Fixed with `hide_has()`: "command does not exist" is now a fact the test declares,
+not an accident of the environment. All 60 cases now touch nothing on the host.
+
+### Diagnostics
+
+- **`check --json`**: stdout carries only a structured JSON document
+  (`version`/`build`/`fail`/`warn`/`checks[]`/`peers[]`); the prose goes to stderr.
+  Easier for an AI to read and for pasting into an issue.
+- **Every FAIL now names the next action** (`run repair`, `run wg-relay watchdog`, …).
+- **shellcheck: zero warnings** — 14 are disabled in place with reasons; no errors.
+  This is a suppression baseline, see "Known limitations".
+- Tests: 33 → **54**, and no longer hardcode the version (`CUR_VER`/`CUR_BUILD`
+  are read from the script under test), so a release no longer breaks the upgrade cases.
 
 ## What 0.3 Fixed
 
@@ -386,6 +443,99 @@ Measured: China Telecom home link → US East, WireGuard tunnel, 1 vCPU / 977 MB
   usable to unusable in 16 minutes (15% cross-border loss). For long-term stability the
   transport matters more than the parameters (TCP-obfuscated protocols; out of scope here)
 
+## On RHEL / Rocky
+
+0.3.2 adapts automatically, but three things are worth knowing — all measured, not theorised.
+
+**1. No minor release of RHEL 8 ships a WireGuard kernel module.**
+WireGuard was merged in 5.6; RHEL 8 stays on the 4.18 baseline (`4.18.0-305` through
+`4.18.0-553` are patch levels, not new minors) and Red Hat never backported it.
+`dnf install wireguard-tools` gives you userspace tools only, and `wg-quick up`
+still fails with `Unknown device type`. The module must come from ELRepo as `kmod-wireguard`.
+
+**Whether you need a reboot depends on whether the kmod matches the running kernel**, not
+on RHEL itself: ELRepo usually builds for the newest el8 kernel, so if it drags in a new
+kernel you have to boot into it. `repair` runs `modprobe` after installing and, on
+failure, points you at the DKMS route (`kernel-devel-$(uname -r)` + `gcc` + `make`) —
+no reboot, but a rebuild on every kernel upgrade.
+
+**2. `firewall-cmd --reload` wipes the iptables rules this script writes.**
+After a reload, `iptables -S FORWARD` contains only `-P FORWARD DROP` and `nat POSTROUTING`
+only its policy line — **no NAT means clients lose network immediately**. The watchdog
+covers it within 2 minutes; the real fix is running `wg-relay repair` right after the reload.
+`check` warns about this whenever firewalld is active.
+
+**3. Stop the client tunnel before you manage the server.**
+With `AllowedIPs = 0.0.0.0/0` on the client, SSH traffic to the server's public IP is routed
+into the tunnel and then dropped by the firewall policy — you lock yourself out and need
+console access. Either stop the tunnel first, or exclude the server IP from the client's
+`AllowedIPs`.
+
+Making clients "internet only, no server ports reachable" needs a separate firewalld
+policy on top; that is distribution-specific configuration and deliberately not in the
+script (the script guarantees forwarding works and FORWARD defaults to DROP).
+firewalld 0.8.2 shipped with RHEL 8 has no `policy` objects (0.9+ only), so the official
+syntax is unavailable — you need a zone target plus port-scoped rich rules. `ROADMAP.md`
+contains the full derivation and the four dead ends tried along the way.
+
+## Generate clients in bulk
+
+Handing out tunnels to a room of 100 machines one `add` at a time is painful — each
+call syncs to the kernel and prints a QR code.
+
+**First time using batch? Run the self-test on your server first** (about a minute,
+fully automatic, restores the pre-test state afterwards):
+
+```bash
+# if you cloned the repo:
+bash tests/server-selftest.sh
+# if you only installed the single-file wg-relay:
+curl -fsSL https://raw.githubusercontent.com/ymf-vet/network/main/tests/server-selftest.sh -o server-selftest.sh
+bash server-selftest.sh
+```
+
+It walks every stage of the batch logic on your real server using temporary configs —
+contiguous default allocation, precise hole refill after `rm --reuse`, orphan configs
+counted as occupied, exactly N confs plus one README inside the zip — and ends with
+"all clear, safe to generate real configs".
+
+```bash
+wg-relay batch                # 100 configs: client100 .. client199
+wg-relay batch 30 200         # 30 configs: client200 .. client229
+wg-relay batch 50 1 phone     # 50 configs: phone1 .. phone50
+```
+
+You get a flat zip: `client100.conf` … `client199.conf` plus a `README.txt` covering
+import steps, the address assigned to each file, a reminder that the zip holds every
+private key, and the third-party client notes.
+
+**Three ways it differs from looping `add`, all of them about not making mistakes:**
+
+1. **Addresses are incremented in-place, not read back from `wg0.conf`.** `add` picks
+   "highest address + 1"; if you write 100 configs first and append the peers at the
+   end, all 100 would claim the same IP.
+2. **One sync at the very end.** `add` syncs every time; 100 adds means 100 syncs.
+   Each batch peer also carries a `#name=client1xx` marker so `wg-relay rm client150`
+   removes exactly that one.
+3. **All-or-nothing.** A failure at config 60, or a failed zip, restores `wg0.conf` to
+   its pre-batch state — no orphan peers holding an address while the client never
+   received the config (which would also make a retry fail on duplicate names).
+
+**Capacity**: in the default `10.9.0.0/24`, `.0`/`.1`/`.255` are unusable, leaving
+`.2`–`.254` — 253 addresses. `batch` computes the remainder up front and refuses rather
+than writing `.256`. Hard cap is 200 per call: beyond that, hand them out in waves
+instead of stuffing hundreds of private keys into one archive.
+
+**The zip contains every private key.** Delete it right after distribution; the script
+writes it with mode 600. If one device is lost, `wg-relay rm client1xx` revokes only
+that one.
+
+Requires the `zip` command (`apt-get install -y zip` / `dnf install -y zip`).
+
+**Where the zip goes**: the current directory by default, falling back to `/root` when
+that is not writable. Override with `WG_BATCH_OUT=/some/dir wg-relay batch`. It never
+lands in `/usr/local/` — that holds executables, not archives full of private keys.
+
 ## Change the port only, not the keys
 
 When the tunnel "suddenly stops connecting" or throughput falls off a cliff,
@@ -396,7 +546,7 @@ The minimal move is the port alone:
 
 ```bash
 wg-relay check                                          # confirm it is not the interface or rules
-sed -i 's/^ListenPort.*/ListenPort = 38743/' /etc/wireguard/wg0.conf
+sed -i 's/^ListenPort.*/ListenPort = <new-port>/' /etc/wireguard/wg0.conf
 systemctl restart wg-quick@wg0
 wg-relay repair                                         # rebuild + persist rules (the old port's rule is cleaned up)
 ```
@@ -407,12 +557,17 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 33 cases
+bash tests/run.sh          # 60 cases
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
 
 Seconds on Linux; on Windows/Git Bash every process spawn goes through the
-security agent, so the same suite takes minutes (3–5 measured here).
+security agent, so the same suite takes minutes (around 15 measured here).
+
+There is also a self-test that runs **on the real server**: `tests/server-selftest.sh`.
+The mock suite checks script logic; the server self-test additionally checks that the
+script logic matches your actual environment (subnet, installed version, zip, address
+accounting). Run it before your first `batch` — see "Generate clients in bulk".
 
 Nothing touches the real system: `iptables`/`wg`/`systemctl`/`ip`/`apt-get`/`curl` are
 replaced by mocks that record calls and keep state files, so it runs as a normal

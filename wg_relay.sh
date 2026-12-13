@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # AI-Wireguard — WireGuard 中继标准包，单文件自足，幂等
-# 版本：0.3  build 2026-12-12（开源，MIT 许可；详见 LICENSE）
-# 子命令：repair 修复 / install 重装 / upgrade 自升级 / add·rm·qr·list 用户管理
-#         check 体检 / status 原始状态 / watchdog 看门狗 / help 帮助 / menu 菜单
+# 版本：0.3.2  build 2026-12-13（开源，MIT 许可；详见 LICENSE）
+# 子命令：repair 修复 / install 重装 / upgrade 自升级 / add·batch·rm·qr·list 用户管理
+#         check [--json] 体检 / status 原始状态 / watchdog 看门狗 / help 帮助 / menu 菜单
 # 看门狗两层：L1 接口与防火墙自愈；L2 peer 握手停滞检测（清 endpoint 触发重协商）
-# 用法：wg_relay.sh [repair|install|upgrade [--check|--yes]|add NAME|rm NAME|qr NAME|list|check|status|watchdog|help|menu]
+# 用法：wg_relay.sh [repair|install|upgrade [--check|--yes]|add NAME|batch [N] [起]|rm NAME|qr NAME|list|check [--json]|status|watchdog|help|menu]
 # 环境变量：WG_SERVER_IP 公网 IP / WG_STALL_SEC 停滞阈值(180) / WG_RATE 限速包速率(1000)
 #           WG_DNS 客户端 DNS / WG_MTU 隧道 MTU(1420) / WG_SUBNET / WG_IF / WG_CONF_DIR
-#           WG_UPDATE_URL 自升级检查地址
+#           WG_RP_FILTER 反向路径校验模式(2) / WG_BOOT_UNIT 开机恢复单元(1) / WG_UPDATE_URL
 
 set -uo pipefail
 umask 077
 
-WG_VERSION="0.3"
-# 构建标识：同一个版本号可能改过多次，光看 0.3 分不清装的是哪个。
+WG_VERSION="0.3.2"
+# 构建标识：同一个版本号可能改过多次，光看版本号分不清装的是哪个。
 # 用日期，天然单调，可以直接比较大小；`wg-relay version` 会打印出来。
-WG_BUILD="2026-12-12"
+WG_BUILD="2026-12-14"
 
 WG_CONF_DIR="${WG_CONF_DIR:-/etc/wireguard}"
 WG_IF="${WG_IF:-wg0}"
@@ -24,6 +24,10 @@ WG_MTU="${WG_MTU:-1420}"
 WG_DNS="${WG_DNS:-1.1.1.1, 8.8.8.8}"
 WG_STALL_SEC="${WG_STALL_SEC:-180}"
 WG_RATE="${WG_RATE:-1000}"
+# 反向路径校验：1=严格，2=松散。WireGuard 是非对称路由——回程包从 wg0 进来、
+# 源地址却是公网，严格模式下内核判定为 martian 直接丢，表现为"隧道能建、流量断续"。
+# VPN 中继的标准做法是 2；真要严格校验就得逐条加路由，代价远大于收益。
+WG_RP_FILTER="${WG_RP_FILTER:-2}"
 WG_PORT_FILE="${WG_CONF_DIR}/.port"
 WG_CONF="${WG_CONF_DIR}/wg0.conf"
 
@@ -38,6 +42,9 @@ WG_RULES="${WG_RULES:-/etc/iptables/rules.v4}"
 WG_WATCHDOG="${WG_BIN_DIR}/wg-watchdog.sh"
 WG_WATCHLOG="${WG_LOG_DIR}/wg-watchdog.log"
 WG_L2_STATE="${WG_L2_STATE:-/run/wg-watchdog.l2}"
+# 开机恢复单元：Debian 系靠 iptables-persistent 落盘，RHEL 系没有这个包（也不该有），
+# 只能靠一个 oneshot 单元开机跑 repair。默认开，Debian 上等于多一层保险。
+WG_BOOT_UNIT="${WG_BOOT_UNIT:-1}"
 WG_UPDATE_URL="${WG_UPDATE_URL:-https://raw.githubusercontent.com/ymf-vet/network/main/wg_relay.sh}"
 
 info(){ echo "[INFO] $*"; }
@@ -96,6 +103,7 @@ backup(){
         return 0
     fi
     mkdir -p "$WG_BACKUPS"
+    # shellcheck disable=SC2155  # date 不会失败，拆分声明反而啰嗦
     local b="${WG_BACKUPS}/wg-$(date +%Y%m%d-%H%M%S).tar.gz"
     tar czf "$b" -C / "${WG_CONF_DIR#/}" 2>/dev/null || die "备份失败"
     ok "已备份到 $b"
@@ -138,11 +146,13 @@ ensure_sysctl(){
     fi
 
     # 网络层安全：整份覆盖写，天然幂等
-    cat > "$s" <<'EOS'
+    # rp_filter 必须是 2（松散），不能是 1。这条在 0.3 里写死成 1，是 RHEL 8 实测
+    # 抓出来的缺陷：严格模式下 WireGuard 的非对称路由被判 martian，流量断断续续。
+    cat > "$s" <<EOS
 # WireGuard 中继 —— 网络层安全基线（wg-relay 管理，勿手改）
 net.ipv4.tcp_syncookies = 1
-net.ipv4.conf.all.rp_filter = 1
-net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.rp_filter = ${WG_RP_FILTER}
+net.ipv4.conf.default.rp_filter = ${WG_RP_FILTER}
 net.ipv4.tcp_max_syn_backlog = 2048
 net.ipv4.tcp_synack_retries = 2
 net.ipv4.icmp_echo_ignore_broadcasts = 1
@@ -156,7 +166,15 @@ net.ipv4.conf.default.send_redirects = 0
 net.ipv4.conf.all.log_martians = 1
 EOS
     sysctl -qp "$s" 2>/dev/null || true
-    ok "IP 转发已开启；安全基线已应用（$s）"
+    # 只落盘不生效，是最容易"看起来 OK 但实际没生效"的一类失败，所以回读 /proc
+    local rp=""
+    [ -r /proc/sys/net/ipv4/conf/all/rp_filter ] && rp=$(cat /proc/sys/net/ipv4/conf/all/rp_filter)
+    if [ -n "$rp" ] && [ "$rp" != "$WG_RP_FILTER" ]; then
+        warn "rp_filter 当前是 $rp（期望 $WG_RP_FILTER）—— 严格模式会丢 WireGuard 回程包"
+    elif [ "$WG_RP_FILTER" != "2" ]; then
+        warn "rp_filter 被改成 $WG_RP_FILTER（非 2）—— 隧道可能出现 martian 丢包"
+    fi
+    ok "IP 转发已开启；安全基线已应用（$s，rp_filter=$WG_RP_FILTER）"
 }
 
 init_server_conf(){
@@ -295,6 +313,7 @@ ensure_firewall(){
     done < <(iptables -S INPUT 2>/dev/null | grep -- '--hashlimit-name wg-limit')
 
     if ! ipt_has INPUT "--dport $port .*--hashlimit-name wg-limit"; then
+        # shellcheck disable=SC2086  # $limit 故意拆成多个 iptables 参数
         iptables -A INPUT -p udp --dport "$port" -m hashlimit $limit -j DROP || die "写入限速规则失败"
     fi
 
@@ -302,6 +321,36 @@ ensure_firewall(){
     ipt_has INPUT "--dport $port .*--hashlimit-name wg-limit" \
         || die "限速规则未生效（检查 iptables 后端）"
     ok "转发/NAT 规则已就位（$eth）；FORWARD 默认 DROP；UDP $port 限速 ${WG_RATE}/s"
+}
+
+install_boot_unit(){
+    # 重启后规则全丢，是 RHEL 8 实测里最危险的一条：脚本只 warn 不失败，
+    # 用户以为装好了，机器一重启客户端就断网。所以不依赖 iptables-persistent，
+    # 直接用 systemd oneshot 在开机后跑一次 repair（repair 不换密钥、不改端口）。
+    [ "$WG_BOOT_UNIT" = "1" ] || { info "WG_BOOT_UNIT=0，跳过开机恢复单元"; return 0; }
+    has systemctl || return 0
+    cat > "${WG_SYSTEMD_DIR}/wg-relay-boot.service" <<EOS
+[Unit]
+Description=wg-relay boot repair (restore tunnel and firewall rules)
+Documentation=https://github.com/ymf-vet/network
+# firewalld 在有它的发行版上要先起：它 reload 时会清空 iptables 规则，
+# 顺序反了就等于白跑一次 repair
+After=network-online.target wg-quick@${WG_IF}.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${WG_BIN_DIR}/wg-relay repair
+RemainAfterExit=yes
+# repair 里已经自己落盘，这里不重复 enable，避免和用户手工管理的单元打架
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
+EOS
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable wg-relay-boot.service >/dev/null 2>&1 \
+        || warn "wg-relay-boot.service 未能 enable（重启后需手工 systemctl start 一次）"
 }
 
 persist_firewall(){
@@ -323,9 +372,16 @@ persist_firewall(){
         if has netfilter-persistent; then
             netfilter-persistent save >/dev/null 2>&1 || true
             ok "防火墙规则已持久化（$WG_RULES，netfilter-persistent）"
+        elif has firewall-cmd; then
+            # RHEL 系：没有 iptables-persistent，且 firewalld reload 会清掉 iptables 规则。
+            # 落盘文件在这里不会被开机读取，真正的兜底是 wg-relay-boot.service。
+            ok "防火墙规则已写入 $WG_RULES；firewalld 系统由 wg-relay-boot.service 开机恢复"
+            warn "  注意：在 firewalld 系统上执行 firewall-cmd --reload 会清空这些 iptables 规则"
+            warn "  需要 reload 时，紧跟一条 wg-relay repair（看门狗最长 2 分钟内也会自己补）"
         else
             warn "规则已写入 $WG_RULES，但未装 iptables-persistent，开机不会自动加载"
-            warn "  安装：apt-get install -y iptables-persistent"
+            warn "  Debian/Ubuntu：apt-get install -y iptables-persistent"
+            warn "  RHEL/Rocky：已提供 wg-relay-boot.service 开机跑 repair，无需该包"
         fi
     else
         warn "iptables-save 失败，规则未持久化（重启后 FORWARD DROP 与限速会丢失）"
@@ -489,29 +545,140 @@ ensure_packages(){
     has iptables || need="$need iptables"
     has qrencode || need="$need qrencode"
     need="${need# }"
-    [ -n "$need" ] || return 0
-    info "安装依赖：$need"
-
-    if has apt-get; then
-        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || warn "apt-get update 失败（EOL 发行版常见），继续尝试安装"
-        # shellcheck disable=SC2086
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $need >/dev/null 2>&1 || warn "apt-get install 失败"
-    elif has yum; then
-        # shellcheck disable=SC2086
-        yum install -y epel-release $need >/dev/null 2>&1 || warn "yum install 失败"
-    else
-        die "无法自动安装：$need —— 请手动安装后重试"
+    if [ -n "$need" ]; then
+        info "安装依赖：$need"
+        if has apt-get; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || warn "apt-get update 失败（EOL 发行版常见），继续尝试安装"
+            # shellcheck disable=SC2086  # $need 是要拆成多个包名的，不能加引号
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $need >/dev/null 2>&1 || warn "apt-get install 失败"
+        elif has yum || has dnf; then
+            ensure_rhel_repo
+            # RHEL 系的包名与 Debian 不同：wireguard-tools 才是用户态工具，
+            # iptables-services 才有 iptables，qrencode 在 EPEL 里
+            local rpm_need=""
+            case "$need" in *wireguard*) rpm_need="$rpm_need wireguard-tools" ;; esac
+            case "$need" in *iptables*)  rpm_need="$rpm_need iptables" ;; esac
+            case "$need" in *qrencode*)  rpm_need="$rpm_need qrencode" ;; esac
+            # shellcheck disable=SC2086  # $rpm_need 同上，按空格拆包名
+            pkg_install $rpm_need || warn "yum install 失败"
+        else
+            die "无法自动安装：$need —— 请手动安装后重试"
+        fi
     fi
 
     # 装完必须复核：静默失败正是 0.2 最严重的问题
-    has wg || die "wireguard-tools 仍未安装（$need）。请检查软件源（EOL 发行版可能 404）后手动安装"
-    has iptables || die "iptables 仍未安装（$need）。Debian/Ubuntu 最小镜像默认只有 nft，缺它无法配置转发/NAT"
+    has wg || die "wireguard-tools 仍未安装。请检查软件源（EOL 发行版可能 404）后手动安装"
+    has iptables || die "iptables 仍未安装。Debian/Ubuntu 最小镜像默认只有 nft，缺它无法配置转发/NAT"
     has qrencode || warn "qrencode 未安装，二维码功能不可用（不影响隧道）"
+    ensure_kmod
+}
+
+pkg_install(){   # 统一的包安装入口：屏蔽交互、失败只 warn 不中断
+    if has dnf; then
+        dnf install -y "$@" >/dev/null 2>&1
+    else
+        yum install -y "$@" >/dev/null 2>&1
+    fi
+}
+
+ensure_rhel_repo(){
+    # RHEL/Rocky 8 的坑都在这里，按踩坑顺序：
+    # 1) epel-release 只提供 wireguard-tools（用户态），内核模块得从 ELRepo 取
+    # 2) ELRepo 的 mirrorlist 在国内常常超时，退回 baseurl
+    # 3) GPG 密钥导入在非交互环境会静默挂起（yum 卡死、日志一片空）
+    has dnf || has yum || return 0
+    has rpm || return 0
+    rpm -q epel-release >/dev/null 2>&1 || pkg_install epel-release || true
+    [ -f /etc/yum.repos.d/elrepo.repo ] && return 0
+    if has curl; then
+        curl -fsSL --max-time 20 https://www.elrepo.org/elrepo-release-8.el8.elrepo.noarch.rpm \
+            -o /tmp/elrepo-release.rpm 2>/dev/null \
+            && rpm --import https://www.elrepo.org/RPM-GPG-KEY-elrepo.org 2>/dev/null \
+            && rpm -Uvh --replacepkgs /tmp/elrepo-release.rpm >/dev/null 2>&1 \
+            && rm -f /tmp/elrepo-release.rpm
+    fi
+    if [ -f /etc/yum.repos.d/elrepo.repo ]; then
+        # mirrorlist 超时是 RHEL 8 实测里排第二的坑，能直连就别走镜像列表
+        sed -i 's|^mirrorlist=|#mirrorlist=|' /etc/yum.repos.d/elrepo.repo 2>/dev/null || true
+        grep -q '^baseurl=' /etc/yum.repos.d/elrepo.repo 2>/dev/null \
+            || sed -i '/^#mirrorlist=/a baseurl=https://elrepo.org/linux/elrepo/el8/$basearch/' /etc/yum.repos.d/elrepo.repo 2>/dev/null || true
+    fi
+}
+
+ensure_kmod(){
+    # 内核没有 wireguard 模块时，wg-quick up 会报 "Unknown device type"。
+    # RHEL 8 的内核基线锁在 4.18，永远不含 WireGuard（5.6 才进主线）——必须装 kmod。
+    has modprobe || return 0
+    modprobe wireguard 2>/dev/null && return 0
+    if has dnf || has yum; then
+        info "内核缺少 wireguard 模块，尝试从 ELRepo 安装 kmod-wireguard ..."
+        pkg_install kmod-wireguard || true
+        modprobe wireguard 2>/dev/null && {
+            flush_kmod_persist
+            return 0
+        }
+    fi
+    # 到这里还失败：可能是宿主内核不支持，也可能是 kmod 版本与运行内核不匹配
+    warn "wireguard 内核模块不可用（modprobe 失败）"
+    warn "  RHEL 8 内核基线是 4.18，不含 WireGuard，需要 kmod-wireguard（ELRepo）"
+    warn "  ELRepo 通常只为最新内核构建 kmod：若它连带装了新内核，需要重启才能生效"
+    warn "  免重启替代：装 kernel-devel-\$(uname -r) gcc make 后用 wireguard-dkms 现场编译"
+}
+
+flush_kmod_persist(){
+    # 模块能加载还不够，重启后得自动加载，否则 wg0 起不来（实测坑之一）
+    local f="/etc/modules-load.d/wireguard.conf"
+    [ -f "$f" ] && grep -qx 'wireguard' "$f" && return 0
+    mkdir -p "$(dirname "$f")" 2>/dev/null || return 0
+    echo wireguard > "$f" 2>/dev/null || warn "无法写入 $f（重启后模块不会自动加载）"
+}
+
+# cmd_check 的副作用有两个：往 _CHECK_LINES / _CHECK_PEERS 里记结论，返回码表示健康度。
+# 人类读的是上面打印的段落；机器读的是 check_json 打印的这两份记录。
+_CHECK_LINES=()
+_CHECK_PEERS=()
+CHK_LINE(){ _CHECK_LINES+=("$1"$'\t'"$2"); }
+
+check_json(){
+    # 给 AI 和脚本用的结构化输出：字段名固定，不随中文文案变化
+    local lv len first=1
+    printf '{"version":"%s","build":"%s","host":"%s","kernel":"%s","time":"%s",' \
+        "$WG_VERSION" "$WG_BUILD" "$(hostname 2>/dev/null)" "$(uname -r)" "$(date '+%F %T')"
+    printf '"fail":%s,"warn":%s,' "${_JSON_FAIL:-0}" "${_JSON_WARN:-0}"
+    printf '"checks":['
+    for lv in "${_CHECK_LINES[@]}"; do
+        [ -n "$lv" ] || continue
+        len=${lv%%$'\t'*}; lv=${lv#*$'\t'}
+        [ "$first" = "1" ] || printf ','
+        first=0
+        printf '{"level":"%s","message":"%s"}' "${len%% *}" "$(json_esc "${lv}")"
+    done
+    printf '],"peers":['
+    # 注意：不能用 printf ... | while read 的管道写法——管道两端各在子 shell 里，
+    # first 改了也不回传，逗号会全丢。这里直接遍历数组。
+    local j=0
+    for lv in "${_CHECK_PEERS[@]}"; do
+        [ -n "$lv" ] || continue
+        [ "$j" -gt 0 ] && printf ','
+        j=$((j + 1))
+        printf '{"key":"%s","state":"%s"}' "${lv%%$'\t'*}" "${lv#*$'\t'}"
+    done
+    printf ']}\n'
+}
+
+json_esc(){   # 只处理 JSON 必须转义的字符；体检文案里没有控制字符
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\t'/\\t}
+    printf '%s' "$s"
 }
 
 cmd_check(){
     # 全链路体检：只读，不改任何东西。每一项都给出明确结论，不用自己看原始输出。
     local fail=0 war=0
+    _CHECK_LINES=(); _CHECK_PEERS=(); _JSON_FAIL=0; _JSON_WARN=0
     echo "===== WireGuard 中继体检 ====="
     printf 'wg-relay %s (build %s)  主机 %s  内核 %s  %s\n\n' "$WG_VERSION" "$WG_BUILD" "$(hostname)" "$(uname -r)" "$(date '+%F %T')"
 
@@ -520,12 +687,14 @@ cmd_check(){
         local mtu
         mtu=$(cat "/sys/class/net/${WG_IF}/mtu" 2>/dev/null)
         if [ "$mtu" = "$WG_MTU" ]; then
-            ok "接口 $WG_IF 在线，MTU $mtu"
+            ok "接口 $WG_IF 在线，MTU $mtu"; CHK_LINE OK "接口 $WG_IF 在线，MTU $mtu"
         else
             warn "接口 $WG_IF 在线，但 MTU 是 ${mtu:-未知}（建议 $WG_MTU）"; war=$((war+1))
+            CHK_LINE WARN "接口 $WG_IF 在线，但 MTU 是 ${mtu:-未知}（建议 $WG_MTU）"
         fi
     else
-        echo "[FAIL] 接口 $WG_IF 不存在"; fail=$((fail+1))
+        echo "[FAIL] 接口 $WG_IF 不存在（运行 wg-relay repair 重建）"; fail=$((fail+1))
+        CHK_LINE FAIL "接口 $WG_IF 不存在（运行 wg-relay repair 重建）"
     fi
 
     # --- 2. 防火墙 ---
@@ -533,47 +702,93 @@ cmd_check(){
     eth=$(default_iface); port=$(read_port)
     if ! has iptables; then
         echo "[FAIL] iptables 未安装，转发/NAT 无法配置（运行 repair 安装）"; fail=$((fail+1))
+        CHK_LINE FAIL "iptables 未安装，转发/NAT 无法配置（运行 repair 安装）"
     else
         if iptables -t nat -C POSTROUTING -s "${WG_SUBNET}.0/24" -o "$eth" -j MASQUERADE >/dev/null 2>&1; then
-            ok "NAT 伪装规则就位（$eth）"
+            ok "NAT 伪装规则就位（$eth）"; CHK_LINE OK "NAT 伪装规则就位（$eth）"
         else
             echo "[FAIL] NAT 规则缺失，客户端无法出网（运行 repair）"; fail=$((fail+1))
+            CHK_LINE FAIL "NAT 规则缺失，客户端无法出网（运行 repair）"
         fi
         if ipt_has FORWARD '^-P FORWARD DROP'; then
-            ok "FORWARD 默认 DROP（防开放代理）"
+            ok "FORWARD 默认 DROP（防开放代理）"; CHK_LINE OK "FORWARD 默认 DROP（防开放代理）"
         else
             warn "FORWARD 策略不是 DROP，建议用 repair 收紧"; war=$((war+1))
+            CHK_LINE WARN "FORWARD 策略不是 DROP，建议用 repair 收紧"
         fi
         # iptables -C 不识别 --hashlimit-name 匹配，改用规则文本判断
         if ipt_has INPUT "--dport $port .*--hashlimit-name wg-limit"; then
             if ipt_has INPUT "--hashlimit-above ${WG_RATE}/sec"; then
-                ok "UDP $port 限速规则在位（${WG_RATE}/s）"
+                ok "UDP $port 限速规则在位（${WG_RATE}/s）"; CHK_LINE OK "UDP $port 限速规则在位（${WG_RATE}/s）"
             else
                 warn "UDP 限速值与 WG_RATE=$WG_RATE 不一致（运行 repair 重写）"; war=$((war+1))
+                CHK_LINE WARN "UDP 限速值与 WG_RATE=$WG_RATE 不一致（运行 repair 重写）"
             fi
         else
             warn "UDP 限速规则缺失（运行 repair 补齐）"; war=$((war+1))
+            CHK_LINE WARN "UDP 限速规则缺失（运行 repair 补齐）"
         fi
         # 重启后规则是否还在：只看运行态是不够的
+        # Debian 系看 iptables-persistent 落盘；RHEL 系没有这个包，看开机恢复单元
         if [ -f "$WG_RULES" ] && grep -q -- '--hashlimit-name wg-limit' "$WG_RULES" 2>/dev/null; then
-            ok "防火墙规则已持久化（$WG_RULES）"
+            ok "防火墙规则已持久化（$WG_RULES）"; CHK_LINE OK "防火墙规则已持久化（$WG_RULES）"
+        elif [ -f "${WG_SYSTEMD_DIR}/wg-relay-boot.service" ]; then
+            ok "防火墙规则由 wg-relay-boot.service 开机恢复（无落盘包亦可）"
+            CHK_LINE OK "防火墙规则由 wg-relay-boot.service 开机恢复"
         else
-            warn "防火墙规则未持久化，重启后 FORWARD DROP 与限速会丢失（运行 repair）"; war=$((war+1))
+            echo "[FAIL] 防火墙规则未持久化，重启后 FORWARD DROP 与限速会丢失（运行 repair）"; fail=$((fail+1))
+            CHK_LINE FAIL "防火墙规则未持久化，重启后规则会丢失（运行 repair）"
         fi
+        # rp_filter：严格模式会丢 WireGuard 回程包（单机最隐蔽的一类故障）
+        local rp=""
+        [ -r /proc/sys/net/ipv4/conf/all/rp_filter ] && rp=$(cat /proc/sys/net/ipv4/conf/all/rp_filter)
+        case "$rp" in
+            '')   : ;;
+            2)    ok "rp_filter=2（松散模式，适合非对称路由）"; CHK_LINE OK "rp_filter=2（松散模式）" ;;
+            *)    echo "[FAIL] rp_filter=$rp（严格模式会丢 WireGuard 回程包，运行 repair 改为 2）"; fail=$((fail+1))
+                  CHK_LINE FAIL "rp_filter=$rp（严格模式会丢回程包，运行 repair 改为 2）" ;;
+        esac
     fi
 
     # --- 3. 服务 ---
     local st
     st=$(systemctl is-active "wg-quick@${WG_IF}" 2>/dev/null)
     if [ "$st" = "active" ]; then
-        ok "wg-quick@${WG_IF} 运行中"
+        ok "wg-quick@${WG_IF} 运行中"; CHK_LINE OK "wg-quick@${WG_IF} 运行中"
     elif ip link show "$WG_IF" >/dev/null 2>&1; then
         warn "接口在线但 wg-quick@${WG_IF} 状态:$st —— 看门狗 L1 无法自愈（运行 repair）"; war=$((war+1))
+        CHK_LINE WARN "接口在线但 wg-quick@${WG_IF} 未托管（看门狗无法自愈，运行 repair）"
     else
-        echo "[FAIL] wg-quick@${WG_IF} 状态:$st"; fail=$((fail+1))
+        echo "[FAIL] wg-quick@${WG_IF} 状态:$st（运行 wg-relay repair 交给 systemd 托管）"; fail=$((fail+1))
+        CHK_LINE FAIL "wg-quick@${WG_IF} 状态:$st（运行 repair 交给 systemd 托管）"
     fi
     st=$(systemctl is-active wg-watchdog.timer 2>/dev/null)
-    [ "$st" = "active" ] && ok "看门狗定时器运行中" || { warn "看门狗定时器未运行（运行 wg-relay watchdog）"; war=$((war+1)); }
+    # shellcheck disable=SC2015  # ok 不会失败，C 不会误触发
+    [ "$st" = "active" ] && { ok "看门狗定时器运行中"; CHK_LINE OK "看门狗定时器运行中"; } \
+        || { warn "看门狗定时器未运行（运行 wg-relay watchdog）"; war=$((war+1))
+             CHK_LINE WARN "看门狗定时器未运行（运行 wg-relay watchdog）"; }
+    # 开机恢复：默认应处于 enabled；没装就是重启后规则会丢
+    if [ "$WG_BOOT_UNIT" = "1" ]; then
+        if [ -f "${WG_SYSTEMD_DIR}/wg-relay-boot.service" ]; then
+            case "$(systemctl is-enabled wg-relay-boot.service 2>/dev/null)" in
+                enabled) ok "开机恢复单元已启用（wg-relay-boot.service）"; CHK_LINE OK "开机恢复单元已启用" ;;
+                *)       warn "wg-relay-boot.service 未 enable（重启后需手工 repair）"; war=$((war+1))
+                         CHK_LINE WARN "wg-relay-boot.service 未 enable" ;;
+            esac
+        else
+            warn "缺少 wg-relay-boot.service（运行 repair 生成）"; war=$((war+1))
+            CHK_LINE WARN "缺少 wg-relay-boot.service（运行 repair 生成）"
+        fi
+    fi
+    # firewalld 冲突：reload 会清空脚本写的 iptables 规则，这是 RHEL 系最危险的行为
+    if has firewall-cmd; then
+        if [ "$(systemctl is-active firewalld 2>/dev/null)" = "active" ]; then
+            warn "firewalld 在运行：执行 firewall-cmd --reload 会清空本脚本的 iptables 规则（NAT/FORWARD）"
+            warn "  需要 reload 时紧跟一条 wg-relay repair；看门狗最长 2 分钟内也会自动补齐"
+            war=$((war+1))
+            CHK_LINE WARN "firewalld 在运行，reload 会清空 iptables 规则（reload 后紧跟 repair）"
+        fi
+    fi
 
     # --- 4. Peer 会话（重点）---
     local now total stalled alive never
@@ -586,6 +801,7 @@ cmd_check(){
         ep=$(wg show "$WG_IF" endpoints 2>/dev/null | awk -v k="$pk" '$1==k{print $2}')
         if [ "${hs:-0}" -eq 0 ]; then
             never=$((never+1))
+            _CHECK_PEERS+=("${pk:0:12}…"$'\t'"idle")
             report+="$(printf '  [IDLE] %s  %-22s 从未握手（配好但没用过）\n' "${pk:0:12}…" "${ep:-none}")"$'\n'
             continue
         fi
@@ -593,8 +809,10 @@ cmd_check(){
         # 阈值必须和看门狗一致，否则同一 peer 会有两个互相矛盾的结论
         if [ "$age" -le "$WG_STALL_SEC" ]; then
             alive=$((alive+1)); mark="[ OK ]"
+            _CHECK_PEERS+=("${pk:0:12}…"$'\t'"active")
         else
             stalled=$((stalled+1)); mark="[WARN]"
+            _CHECK_PEERS+=("${pk:0:12}…"$'\t'"stalled")
             war=$((war+1))
         fi
         txt=$(printf '  %s %s  %-22s 握手 %s 秒前\n' "$mark" "${pk:0:12}…" "${ep:-none}" "$age")
@@ -605,7 +823,7 @@ cmd_check(){
              done)
 
     if [ "$total" -eq 0 ]; then
-        warn "没有任何 peer 配置"
+        warn "没有任何 peer 配置"; CHK_LINE WARN "没有任何 peer 配置"
     else
         ok "peer 共 $total 个：$alive 活跃 / $stalled 停滞 / $never 从未连接"
         printf '%s' "$report"
@@ -616,31 +834,50 @@ cmd_check(){
             echo "    · 客户端离线或防火墙拦了 UDP $port"
             echo "  处理：在客户端重新连接；连接后若仍停滞，核对客户端 Endpoint 是否指向正确 IP。"
         fi
+        # 地址用量：只增不退最怕的就是"删了一堆、地址一路涨到用完而没人知道"。
+        # 这里报出来，顺带指出中间浪费了多少、能不能复用。
+        local used_now holes_now hcount
+        used_now=$(subnet_host_used)
+        holes_now=$(subnet_holes)
+        hcount=0
+        [ -n "${holes_now// /}" ] && hcount=$(printf '%s\n' $holes_now | wc -l)
+        if [ "$hcount" -gt 0 ]; then
+            info "地址用量：上限 .254，当前最高 .${used_now}，中间有 ${hcount} 个空洞（${holes_now}）"
+            info "  空洞不会被自动回收；要复用加 --reuse：wg-relay batch N <起> --reuse"
+        else
+            info "地址用量：上限 .254，当前最高 .${used_now}，无空洞"
+        fi
     fi
 
     # --- 5. 客户端配置 ---
     local cpk nconf
     cpk=$(wg pubkey < "${WG_CONF_DIR}/cprivatekey" 2>/dev/null || true)
+    # shellcheck disable=SC2010  # 固定目录、文件名无空格管道符
     nconf=$(ls "${WG_CONF_DIR}"/*.conf 2>/dev/null | grep -vc '/wg0\.conf$' || true)
     if [ -f "${WG_CONF_DIR}/client.conf" ]; then
         if [ -n "$cpk" ] && grep -q "PublicKey = $cpk" "$WG_CONF" 2>/dev/null; then
-            ok "客户端配置有效（${WG_CONF_DIR}/client.conf）"
+            ok "客户端配置有效（${WG_CONF_DIR}/client.conf）"; CHK_LINE OK "客户端配置有效"
         else
             warn "client.conf 存在，但服务端没有对应 peer —— 这份配置连不上（用 add 新建客户端）"; war=$((war+1))
+            CHK_LINE WARN "client.conf 存在但服务端没有对应 peer（用 add 新建）"
         fi
     elif [ "${nconf:-0}" -gt 0 ]; then
-        ok "客户端配置 ${nconf} 份（没有默认 client.conf，正常）"
+        ok "客户端配置 ${nconf} 份（没有默认 client.conf，正常）"; CHK_LINE OK "客户端配置 ${nconf} 份"
     else
         warn "没有任何客户端配置，无法给客户端导入（运行 repair 或 add <名字>）"; war=$((war+1))
+        CHK_LINE WARN "没有任何客户端配置（运行 repair 或 add <名字>）"
     fi
 
     # --- 6. 系统资源 ---
     local duse muse
     duse=$(df -P / | awk 'NR==2{gsub(/%/,"",$5); print $5}')
     muse=$(free -m | awk '/^Mem:/{print $3}')
-    [ "${duse:-0}" -lt 80 ] && ok "磁盘 ${duse}%，内存 ${muse}M" || { warn "磁盘 ${duse}%，偏高"; war=$((war+1)); }
+    # shellcheck disable=SC2015  # ok 不会失败，C 不会误触发
+    [ "${duse:-0}" -lt 80 ] && { ok "磁盘 ${duse}%，内存 ${muse}M"; CHK_LINE OK "磁盘 ${duse}%，内存 ${muse}M"; } \
+        || { warn "磁盘 ${duse}%，偏高"; war=$((war+1)); CHK_LINE WARN "磁盘 ${duse}%，偏高"; }
 
     # --- 结论 ---
+    _JSON_FAIL=$fail; _JSON_WARN=$war
     echo
     if [ "$fail" -gt 0 ]; then
         echo "结论：$fail 项故障、$war 项警告 —— 运行 wg-relay repair 修复"
@@ -654,6 +891,15 @@ cmd_check(){
     fi
 }
 
+cmd_check_json(){
+    # 人类看的段落照常打到 stderr，stdout 只留一份 JSON —— 这样 `wg-relay check --json | jq` 直接可用
+    local rc
+    cmd_check >&2
+    rc=$?
+    check_json
+    return "$rc"
+}
+
 status(){
     echo "----- WireGuard relay -----"
     ip -4 addr show "$WG_IF" 2>/dev/null | grep inet || warn "$WG_IF 没有地址"
@@ -662,12 +908,15 @@ status(){
     iptables -t nat -S POSTROUTING 2>/dev/null | grep "$WG_SUBNET" || warn "NAT 规则缺失"
     iptables -S INPUT 2>/dev/null | grep -- '--hashlimit-name wg-limit' || warn "限速规则缺失"
     echo "----- persist -----"
+    # shellcheck disable=SC2015  # echo 不会失败，C 不会误触发
     [ -f "$WG_RULES" ] && echo "$WG_RULES ($(wc -l < "$WG_RULES") 行)" || warn "规则未持久化"
     echo "----- services -----"
     systemctl is-active "wg-quick@${WG_IF}" 2>/dev/null || true
     systemctl is-active wg-watchdog.timer 2>/dev/null || true
     echo "----- files -----"
+    # shellcheck disable=SC2012  # 给人看的原始列表，固定目录
     ls -ld "$WG_CONF_DIR"
+    # shellcheck disable=SC2012  # 同上
     ls -l "$WG_CONF_DIR" | head -n 20
 }
 
@@ -694,6 +943,7 @@ cmd_repair(){
     ensure_running
     ensure_firewall
     persist_firewall
+    install_boot_unit
     install_watchdog
     status
     ok "repair 完成"
@@ -719,6 +969,7 @@ cmd_install(){
     systemctl start "wg-quick@${WG_IF}" || wg-quick up "$WG_IF" || die "启动失败"
     ensure_firewall
     persist_firewall
+    install_boot_unit
     install_watchdog
     ok "重装完成，无需重启机器"
     cmd_qr client
@@ -790,6 +1041,326 @@ cmd_qr(){
     fi
 }
 
+# ---------------------------------------------------------------- 批量生成
+# 为什么单独写一套而不是 for 循环调 cmd_add：
+#  1) write_client_conf 每次都从 wg0.conf 里取"最大地址 +1"，如果先写 100 份配置文件、
+#     最后才统一追加 peer，这 100 份会全部抢到同一个 IP。所以地址必须自己递增。
+#  2) cmd_add 每加一个都要 sync_conf + 打印二维码，100 个就是 100 次 syncconf，慢且无意义。
+#     批量只在最后同步一次。
+#  3) 中途失败必须能整体回滚，否则会留下"配置文件生成了但 peer 没进 wg0.conf"的孤儿。
+
+subnet_host_used(){
+    # 子网里已占用的最后一个主机位。同时看 wg0.conf 和残留的 .conf 文件——
+    # 只看 wg0.conf 的话，孤儿配置里的地址会被当成空闲，追加时就会撞上。
+    local last
+    last=$(
+        {
+            grep -oE "${WG_SUBNET}\.[0-9]+/32" "$WG_CONF" 2>/dev/null | awk -F'[./]' '{print $4}'
+            addr_config_files
+        } | sort -n | tail -n1
+    )
+    echo "${last:-1}"
+}
+
+subnet_taken(){   # $1=主机位；0=已被占用
+    grep -qE "${WG_SUBNET}\.${1}/32" "$WG_CONF" 2>/dev/null
+}
+
+addr_config_files(){   # 输出所有客户端配置里用到的 IP 尾数
+    # 只看 wg0.conf 是不够的：.conf 文件可能残留（rm 失败、手工删 peer 行），
+    # 那些地址一旦被复用，就会有两份配置指向同一个 IP。复用前必须以这些为准。
+    local f
+    for f in "${WG_CONF_DIR}"/*.conf; do
+        [ -f "$f" ] || continue
+        [ "$(basename "$f")" = "wg0.conf" ] && continue
+        grep -E '^Address' "$f" 2>/dev/null | grep -oE "${WG_SUBNET}\.[0-9]+" | grep -oE '[0-9]+$'
+    done | sort -n -u
+}
+
+host_taken_by_conf(){   # $1=主机位；0=有 .conf 文件占着它
+    local f
+    for f in "${WG_CONF_DIR}"/*.conf; do
+        [ -f "$f" ] || continue
+        [ "$(basename "$f")" = "wg0.conf" ] && continue
+        grep -qE "^Address[[:space:]]*=[[:space:]]*${WG_SUBNET}\.${1}/" "$f" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+subnet_holes(){   # 输出 .2~最大已用 之间没被占用的主机位，空格分隔
+    # 只关心"中间的空洞"，尾部之后的不算——那是正常的可用空间。
+    # 同时排除 .conf 文件里还挂着的地址，避免复用后地址重叠。
+    local used a out="" taken
+    used=$(subnet_host_used)
+    [ "$used" -lt 3 ] && { echo ""; return 0; }
+    taken=" $(addr_config_files | tr '\n' ' ') "
+    for a in $(seq 2 "$used"); do
+        case "$taken" in *" $a "*) continue ;; esac
+        subnet_taken "$a" || out="$out $a"
+    done
+    echo "${out# }"
+}
+
+write_batch_conf(){   # $1=名字 $2=IP 尾数；配置写到 stdout，密钥落盘（rm 时要靠它反推公钥）
+    local name="$1" ip="$2" priv pub s2 srv port
+    local keyfile="${WG_CONF_DIR}/${name}.key"
+    if [ -s "$keyfile" ]; then
+        priv=$(cat "$keyfile")
+    else
+        priv=$(wg genkey)
+        printf '%s\n' "$priv" > "$keyfile" || return 1
+        chmod 600 "$keyfile"
+    fi
+    pub=$(printf '%s' "$priv" | wg pubkey)
+    s2=$(cat "${WG_CONF_DIR}/spublickey")
+    port=$(read_port)
+    srv="${WG_SERVER_IP:-}"
+    [ -n "$srv" ] || srv=$(server_ip)
+    [ -n "$srv" ] || srv="SERVER_IP_UNKNOWN"
+    cat <<EOF
+[Interface]
+PrivateKey = $priv
+Address = ${WG_SUBNET}.${ip}/24
+DNS = $WG_DNS
+MTU = $WG_MTU
+
+[Peer]
+PublicKey = $s2
+Endpoint = ${srv}:${port}
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+EOF
+}
+
+batch_readme(){   # $1=目录 $2=起始号 $3=个数 $4=端口 $5=服务器IP $6=子网起始IP尾数
+    local dir="$1" start="$2" n="$3" port="$4" srv="$5" firstip="$6" i lastip
+    lastip=$((firstip + n - 1))
+    cat > "${dir}/README.txt" <<EOR
+AI-Wireguard 批量客户端配置
+================================
+
+共 $n 份配置：client${start}.conf ~ client$((start + n - 1)).conf
+每份都已经在服务端注册为独立 peer，导入即用，互相之间不共享密钥。
+
+怎么用
+------
+手机：WireGuard 官方 App → 右下角 + → 扫描二维码（在服务器上跑 wg-relay qr client100）
+     或 "从文件导入" → 选对应的 .conf 文件
+电脑：WireGuard 官方客户端 → 导入隧道 → 选 .conf 文件
+命令行：wg-quick up ./client100.conf（需要 root）
+
+重要
+----
+1. 每个文件对应一台设备，不要多人共用同一个。共用会出现两台设备抢同一份
+   endpoint，双方都时断时续，而且服务端只能看到一个 peer 在线。
+2. 这个 zip 里含全部私钥。发出去之后立刻删除，别留在聊天记录、网盘或邮箱里。
+3. 某台设备丢失 → 在服务器上 wg-relay rm client1xx，其余设备不受影响。
+
+参数（导入后一般不用改）
+------------------------
+服务器：${srv}:${port}
+网段：  ${WG_SUBNET}.0/24，本次分配 ${WG_SUBNET}.${firstip} ~ ${WG_SUBNET}.${lastip}
+DNS：   ${WG_DNS}
+MTU：   ${WG_MTU}
+Keepalive：25 秒（家宽 NAT 后面靠它保活）
+
+用第三方客户端（mihomo / sing-box / Clash）
+--------------------------------------------
+它们的 wireguard 出站不会继承 PersistentKeepalive，必须自己补一行
+  persistent-keepalive: 25
+否则症状是"三次请求只成功一次"，而服务端看一切正常。
+另外把 MTU 降到 1280，并把服务器 IP 排除出隧道，否则会自锁。
+
+排障
+----
+连不上先看服务端 wg-relay check 的结论，别只看 wg show 的握手时间。
+EOR
+}
+
+cmd_batch(){
+    need_root
+    # 先摘出 --reuse 标志，剩下的按位置解析，这样 `batch --reuse 10 300` 和
+    # `batch 10 300 --reuse` 都能用
+    local reuse=0 pos=()
+    local a
+    for a in "$@"; do
+        case "$a" in
+            --reuse|reuse) reuse=1 ;;
+            *) pos+=("$a") ;;
+        esac
+    done
+    local count="${pos[0]:-100}" start="${pos[1]:-100}" name_prefix="${pos[2]:-client}"
+    case "$count" in ''|*[!0-9]*) die "个数必须是数字：wg-relay batch [个数] [起始编号]" ;; esac
+    case "$start" in ''|*[!0-9]*) die "起始编号必须是数字" ;; esac
+    [ "$count" -ge 1 ] || die "个数至少为 1"
+    [ "$count" -le 200 ] || die "单次最多 200 个（再多请分批，避免一个 zip 里全是私钥）"
+    [ -f "$WG_CONF" ] || die "请先运行 wg-relay repair"
+    has zip || die "需要 zip 命令打包：apt-get install -y zip / dnf install -y zip"
+    has wg  || die "需要 wg 命令生成密钥"
+
+    # 先查重名，再算地址：反过来的话，重名失败时用户已经看到"地址分配 .6~.8"，
+    # 会误以为地址被预定了。查重在前面，失败就只报重名，不释放任何误导信息。
+    local i name conflicts=""
+    for ((i = 0; i < count; i++)); do
+        name="${name_prefix}$((start + i))"
+        if [ -f "${WG_CONF_DIR}/${name}.conf" ] || grep -q "^#name=${name}$" "$WG_CONF" 2>/dev/null; then
+            conflicts="$conflicts $name"
+        fi
+    done
+    [ -z "$conflicts" ] || die "这些客户端已存在，先删掉或换起始编号：$conflicts"
+
+    # 地址预算：/24 里 .0 网络、.1 服务端、.255 广播不可用，能分出去的是 .2~.254
+    local used first_ip last_ip room holes
+    used=$(subnet_host_used)
+    holes=$(subnet_holes)
+    first_ip=$((used + 1))
+    last_ip=$((first_ip + count - 1))
+
+    # --reuse：优先填中间的空洞，省地址；默认不复用——地址单调递增，
+    # 历史日志里同一个 IP 就不会代表两个人。整段连续空洞放不下就一直追加。
+    if [ "$reuse" = "1" ] && [ -n "$holes" ]; then
+        local seg_start="" seg_len=0 h prev=""
+        for h in $holes; do
+            if [ -n "$prev" ] && [ "$h" -eq "$((prev + 1))" ]; then
+                seg_len=$((seg_len + 1))
+            else
+                seg_start="$h"; seg_len=1
+            fi
+            if [ "$seg_len" -ge "$count" ]; then
+                first_ip="$seg_start"
+                last_ip=$((seg_start + count - 1))
+                break
+            fi
+            prev="$h"
+        done
+        if [ "$first_ip" -lt "$used" ]; then
+            # 硬校验：复用段的每个地址都必须真的空着。holes 是连续的，理论上不会跨过
+            # 已占用区，但这里再查一遍——地址重叠是最难查的一类故障。
+            local a bad=0
+            for a in $(seq "$first_ip" "$last_ip"); do
+                if subnet_taken "$a" || host_taken_by_conf "$a"; then
+                    bad=1; break
+                fi
+            done
+            if [ "$bad" = "1" ]; then
+                first_ip=$((used + 1))
+                last_ip=$((first_ip + count - 1))
+                warn "复用段与已占用地址冲突，退回追加分配"
+            else
+                info "复用空洞：从 ${WG_SUBNET}.${first_ip} 开始（不回落到追加）"
+            fi
+        else
+            warn "空洞不够 $count 个连续，退回追加分配"
+        fi
+    fi
+    if [ "$first_ip" -lt 2 ]; then first_ip=2; fi
+    if [ "$last_ip" -gt 254 ]; then
+        room=$((254 - used))
+        die "子网 ${WG_SUBNET}.0/24 只剩 $room 个可用地址，放不下 $count 个${holes:+（中间另有空洞，可加 --reuse）}。先删掉不用的客户端，或换更大的子网"
+    fi
+    [ -z "${holes// /}" ] || info "地址段中间有空洞（$holes），默认不复用；要复用请加 --reuse"
+
+    info "准备生成 $count 份配置：${name_prefix}${start} ~ ${name_prefix}$((start + count - 1))"
+    info "地址分配：${WG_SUBNET}.${first_ip} ~ ${WG_SUBNET}.${last_ip}"
+
+    local work out bak outdir
+    work=$(mktemp -d) || die "无法创建临时目录"
+    # 输出位置：优先当前目录（用户在哪跑就放哪），不可写则退到 /root。
+    # 绝不能写到 /usr/local/ —— 那是可执行文件目录，往里塞一个满是私钥的 zip 不合适。
+    outdir="${WG_BATCH_OUT:-$PWD}"
+    [ -w "$outdir" ] || outdir="/root"
+    [ -d "$outdir" ] || outdir="/tmp"
+    out="${outdir}/wg-batch-${name_prefix}${start}-$((start + count - 1))-$(date +%Y%m%d-%H%M%S).zip"
+    : > "${work}/.peers"
+
+    # wg0.conf 先整体备份：中途失败要能一键退回
+    bak="${WG_CONF}.batch-bak-$(date +%Y%m%d-%H%M%S)"
+    cp -a "$WG_CONF" "$bak" || { rm -rf "$work"; die "无法备份 $WG_CONF"; }
+
+    local pub_pair priv pub ip_tail n=0
+    for ((i = 0; i < count; i++)); do
+        name="${name_prefix}$((start + i))"
+        ip_tail=$((first_ip + i))
+        # 生成到临时目录，先不碰 wg0.conf；成功后再留一份到 WG_CONF_DIR。
+        # 服务器上留副本不是为了再发一次，而是为了让"这个名字占着哪个 IP"可追踪：
+        # 否则删掉 peer 后那个地址就成了谁也看不见的空洞，--reuse 也会把它当空闲。
+        if ! write_batch_conf "$name" "$ip_tail" > "${work}/${name}.conf" 2>"${work}/.err"; then
+            warn "生成 $name 失败：$(cat "${work}/.err" 2>/dev/null)"
+            break
+        fi
+        priv=$(sed -n 's/^PrivateKey = //p' "${work}/${name}.conf" | head -n1)
+        pub=$(printf '%s' "$priv" | wg pubkey)
+        chmod 600 "${work}/${name}.conf"
+        cp "${work}/${name}.conf" "${WG_CONF_DIR}/${name}.conf" 2>/dev/null || true
+        chmod 600 "${WG_CONF_DIR}/${name}.conf" 2>/dev/null || true
+        printf '\n[Peer]\n#name=%s\nPublicKey = %s\nAllowedIPs = %s.%s/32\n' \
+            "$name" "$pub" "$WG_SUBNET" "$ip_tail" >> "${work}/.peers"
+        n=$((n + 1))
+    done
+
+    if [ "$n" -ne "$count" ]; then
+        warn "只生成了 $n/$count 份，整体回滚，未改动任何东西"
+        batch_drop_confs "$name_prefix" "$start" "$count"
+        rm -rf "$work"
+        die "批量生成失败"
+    fi
+
+    # 全部生成成功才合并进 wg0.conf，然后一次性同步到内核
+    cat "${work}/.peers" >> "$WG_CONF"
+    if ! sync_conf; then
+        warn "syncconf 失败，回滚 wg0.conf 到批量前的状态"
+        cp -a "$bak" "$WG_CONF"
+        sync_conf >/dev/null 2>&1 || warn "回滚后 syncconf 仍失败，请手工检查"
+        rm -rf "$work"
+        die "批量生成已回滚"
+    fi
+
+    batch_readme "$work" "$start" "$count" "$(read_port)" "${WG_SERVER_IP:-$(server_ip)}" "$first_ip"
+
+    # 打包失败必须回滚：否则 wg0.conf 里留着一批"已注册但客户端拿不到配置"的孤儿 peer，
+    # 用户下次再试会撞重名，而且这些地址已经被永久占掉。
+    if ! batch_pack "$work" "$out"; then
+        warn "打包失败，回滚 wg0.conf（不留下拿不到配置的孤儿 peer）"
+        cp -a "$bak" "$WG_CONF"
+        sync_conf >/dev/null 2>&1 || warn "回滚后 syncconf 失败，请手工检查"
+        batch_drop_confs "$name_prefix" "$start" "$count"
+        rm -rf "$work"
+        die "批量生成已回滚，未做任何改动"
+    fi
+    rm -rf "$work"
+    chmod 600 "$out" 2>/dev/null || true
+
+    ok "已生成 $n 份配置并注册到服务端，打包：$out"
+    info "服务端已生效，客户端导入即可用；zip 内含全部私钥，发出后请删除"
+    info "删除某个客户端：wg-relay rm ${name_prefix}${start}（不动其余设备）"
+    info "批量前的配置备份：$bak"
+}
+
+batch_drop_confs(){   # $1=前缀 $2=起始 $3=个数：清掉这批可能已落盘的 .conf/.key
+    # 回滚时必须连 .conf/.key 一起清：留着的话地址会被当成已占用，
+    # 用户重试 batch 会撞重名，也占着地址不放。
+    local i name
+    for ((i = 0; i < $3; i++)); do
+        name="$1$(( $2 + i ))"
+        rm -f "${WG_CONF_DIR}/${name}.conf" "${WG_CONF_DIR}/${name}.key" 2>/dev/null || true
+    done
+}
+
+batch_pack(){   # $1=临时目录 $2=输出 zip
+    local work="$1" out="$2" dir i
+    dir=$(cd "$(dirname "$out")" 2>/dev/null && pwd) || return 1
+    out="${dir}/$(basename "$out")"
+    # 只打这几样：*.conf + README.txt。
+    # 不能用 `zip -r .`——那会把 .peers（内部 peer 列表）和 .err 一起塞进去，
+    # 发给客户的东西里不该有脚本的内部中间文件。
+    local files=("${work}/README.txt")
+    for i in "${work}"/*.conf; do
+        [ -f "$i" ] && files+=("$i")
+    done
+    ( cd "$work" && zip -q -j "$out" "${files[@]}" ) || return 1
+    [ -s "$out" ] || return 1
+}
+
 cmd_help(){
     cat <<EOS
 wg-relay (AI-Wireguard) $WG_VERSION build $WG_BUILD — WireGuard 中继标准包（单文件，幂等）
@@ -797,12 +1368,16 @@ wg-relay (AI-Wireguard) $WG_VERSION build $WG_BUILD — WireGuard 中继标准�
 用法: wg-relay <命令> [参数]
 
   check            完整体检，只读，排障第一步
+  check --json     同上，但 stdout 输出机器可读的 JSON（给人看的文字走 stderr）
   repair           检查并修复，幂等，不动密钥和端口
   install          重装，会换密钥和端口（需输入 YES）
   upgrade          检查更新；有更新先诊断环境，健康才升级，否则不动
   upgrade --check  只检查不升级（退出码 10 = 有可用更新）
   upgrade --yes    非交互升级（给定时任务用；诊断不过仍然拒绝）
   add NAME         添加客户端，打印配置与二维码
+  batch [N] [起]    批量生成 N 份（默认 100），从 client<起> 编号（默认 100），
+                   注册进服务端并打包成 zip（含 README.txt）；起=100 时得到 client100~client199
+                   地址默认只追加不复用（同一个 IP 永远对应同一个人）；要填中间的空洞加 --reuse
   rm NAME          删除客户端
   qr NAME          显示客户端二维码
   list             列出客户端与在线 peer
@@ -820,13 +1395,18 @@ wg-relay (AI-Wireguard) $WG_VERSION build $WG_BUILD — WireGuard 中继标准�
   WG_MTU=1420                隧道 MTU
   WG_SUBNET=10.9.0           内网前缀（改成 10.77.0 之类也安全）
   WG_IF=wg0                  接口名
+  WG_RP_FILTER=2             反向路径校验：2=松散（VPN 中继正解），1=严格会丢回程包
+  WG_BOOT_UNIT=1             生成开机恢复单元 wg-relay-boot.service（RHEL 系必需，Debian 也无害）
   WG_UPDATE_URL=<url>        自升级检查地址（默认指向 GitHub 仓库）
 
 典型用法:
   wg-relay check            先只读体检
   wg-relay repair           再修复
   wg-relay upgrade          看看有没有新版，有就先诊断再升
-  WG_SERVER_IP=1.2.3.4 wg-relay add phone
+  wg-relay add phone
+  wg-relay batch              批量 100 份：client100 ~ client199，打包成 zip
+  wg-relay batch 30 200       批量 30 份：client200 ~ client229
+  wg-relay batch 10 300 --reuse  空闲地址不够时，复用中间的地址空洞
 EOS
 }
 
@@ -919,6 +1499,7 @@ cmd_upgrade(){
     ok "诊断通过"
 
     bak="${target}.bak-${cur}-${curbuild}"
+    # shellcheck disable=SC2015  # 文件不存在时跳过备份是预期行为
     [ -f "$target" ] && cp -a "$target" "$bak" 2>/dev/null || true
     cp "$tmp" "${target}.new" || { rm -f "$tmp"; die "写入 ${target}.new 失败"; }
     chmod 755 "${target}.new"
@@ -949,6 +1530,7 @@ cmd_menu(){
         echo " 4) 添加用户"
         echo " 5) 列出用户"
         echo " 6) 删除用户"
+        echo "10) 批量生成配置（打包成 zip）"
         echo " 7) 完整体检（推荐排障第一步）"
         echo " 8) 查看原始状态"
         echo " 9) 检查更新（有更新先诊断再升级）"
@@ -964,6 +1546,11 @@ cmd_menu(){
             7) cmd_check ;;
             8) status ;;
             9) cmd_upgrade ask ;;
+            10)
+                local bn bs
+                read -r -p "生成多少个 [100]: " bn
+                read -r -p "起始编号 [100]: " bs
+                cmd_batch "${bn:-100}" "${bs:-100}" ;;
             0) exit 0 ;;
             *) echo "无效选择" ;;
         esac
@@ -981,10 +1568,15 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 *)             cmd_upgrade ask ;;
             esac ;;
         add)          cmd_add "${2:-}" ;;
+        batch)        cmd_batch "${@:2}" ;;
         rm|remove)    cmd_rm "${2:-}" ;;
         qr)           cmd_qr "${2:-client}" ;;
         list)         cmd_list ;;
-        check|doctor) cmd_check ;;
+        check|doctor)
+            case "${2:-}" in
+                --json|json) cmd_check_json ;;
+                *)           cmd_check ;;
+            esac ;;
         status)       status ;;
         version|-v|--version) echo "wg-relay (AI-Wireguard) $WG_VERSION (build $WG_BUILD)" ;;
         help|-h|--help) cmd_help ;;

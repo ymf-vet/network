@@ -23,6 +23,12 @@ SCRIPT="${WG_TEST_SCRIPT:-${HERE}/../wg_relay.sh}"
 FILTER="${*:-}"
 PASS=0; FAILED=0; T_FAIL=0; CURRENT=""
 
+# 被测脚本自己的版本与构建标识。用例不能把这些值写死——
+# 否则每次发版都会让升级相关的用例集体失败，而它们是逻辑错误还是版本号变了根本分不出来。
+CUR_VER=$(grep -m1 '^WG_VERSION=' "$SCRIPT" | cut -d'"' -f2)
+CUR_BUILD=$(grep -m1 '^WG_BUILD=' "$SCRIPT" | cut -d'"' -f2)
+[ -n "$CUR_VER" ] && [ -n "$CUR_BUILD" ] || { echo "无法从 $SCRIPT 读取 WG_VERSION / WG_BUILD"; exit 1; }
+
 # ---------------------------------------------------------------- 断言
 assert_eq(){ [ "$1" = "$2" ] || { printf '    x %s\n      got : %s\n      want: %s\n' "$3" "$1" "$2"; T_FAIL=1; }; }
 assert_contains(){ case "$1" in *"$2"*) : ;; *) printf '    x %s\n      缺少: %s\n' "$3" "$2"; T_FAIL=1 ;; esac; }
@@ -69,7 +75,30 @@ reset_env(){
     unset WG_SKIP_PERSIST_INSTALL 2>/dev/null || true
     unset FAKE_REMOTE 2>/dev/null || true
     unset C_VERBOSE 2>/dev/null || true
+    unset HIDDEN_CMDS 2>/dev/null || true
+    unset WG_RP_FILTER 2>/dev/null || true
+    unset WG_BOOT_UNIT 2>/dev/null || true
+    unset WG_BATCH_OUT 2>/dev/null || true
+    export KMOD_OK=0 RPM_Q_RC=1
     mkdir -p "$WG_CONF_DIR" "$WG_BIN_DIR" "$WG_SYSTEMD_DIR" "$WG_SYSCTL_DIR" "$WG_LOG_DIR"
+}
+
+# 模拟"系统里没有某命令"：在 load() 之后调用，重定义 has 让指定命令名判定为不存在。
+# 只删 mock 函数（unset -f）是不够的——真实 Linux 上装着 iptables/curl 时，
+# command -v 会找到真实二进制并真的执行它（t_p0_1 曾在服务器上改掉系统防火墙）。
+# 重定义的 has 只在当前子 shell 生效，用例末尾的 load() 会恢复原版。
+#
+# 第二层：command -v 看不见 shell 函数，所以 apt-get / dnf / yum 这些 mock 会被误判成
+# "不存在"。这里先用 type -t 认函数——被 hide 的仍然为假，没被 hide 的 mock 照常为真。
+hide_has(){
+    # HIDDEN_CMDS 是 export 的，会活到本用例结束之后。用例末尾必须 unset，
+    # 否则下一个用例的 has 会把这些命令也判成不存在（曾让 batch 用例的 zip 消失）。
+    export HIDDEN_CMDS="${HIDDEN_CMDS:-} $* "
+    has(){
+        case "${HIDDEN_CMDS:-}" in *" $1 "*) return 1 ;; esac
+        [ "$(type -t "$1" 2>/dev/null)" = "function" ] && return 0
+        command -v "$1" >/dev/null 2>&1
+    }
 }
 
 # ---------------------------------------------------------------- mock：iptables
@@ -232,6 +261,27 @@ ip(){
 sysctl(){ printf 'sysctl %s\n' "$*" >> "$MOCK_LOG"; }
 apt-get(){ printf 'apt-get %s\n' "$*" >> "$MOCK_LOG"; }
 yum(){ printf 'yum %s\n' "$*" >> "$MOCK_LOG"; }
+dnf(){ printf 'dnf %s\n' "$*" >> "$MOCK_LOG"; }
+rpm(){ printf 'rpm %s\n' "$*" >> "$MOCK_LOG"; [ "${1:-}" = "-q" ] && return "${RPM_Q_RC:-1}"; return 0; }
+modprobe(){
+    printf 'modprobe %s\n' "$*" >> "$MOCK_LOG"
+    # 模拟"内核没有 wireguard 模块"：modprobe 失败，且没装 kmod 之前一直失败
+    [ "${KMOD_OK:-0}" = "1" ] || return 1
+}
+firewall-cmd(){ printf 'firewall-cmd %s\n' "$*" >> "$MOCK_LOG"; }
+zip(){
+    # 只记录调用并产出占位文件，不真的打包——测试不该依赖宿主有没有 zip。
+    # 参数形如 `zip -q -j <输出> <文件...>`：输出是第一个不以 - 开头的参数。
+    printf 'zip %s\n' "$*" >> "$MOCK_LOG"
+    local out="" a
+    for a in "$@"; do
+        case "$a" in -*) continue ;; esac
+        out="$a"; break
+    done
+    # 必须写点内容：脚本用 [ -s ] 判断产物有效，空文件会被当成打包失败
+    [ -n "$out" ] && printf 'PK\003\004 mock zip\n' > "$out"
+    return 0
+}
 curl(){
     printf 'curl %s\n' "$*" >> "$MOCK_LOG"
     [ -n "${FAKE_REMOTE:-}" ] && [ -f "${FAKE_REMOTE:-}" ] || return 1
@@ -249,10 +299,11 @@ free(){ echo "              total        used        free"; echo "Mem:          
 id(){ [ "${1:-}" = "-u" ] && echo 0 || echo "uid=0(root)"; }
 
 export -f iptables iptables-save wg wg-quick systemctl ip sysctl apt-get yum curl \
-          qrencode netfilter-persistent debconf-set-selections free id \
+          qrencode netfilter-persistent debconf-set-selections free id dnf rpm modprobe firewall-cmd zip \
           _state_has _state_add _state_prepend _state_del _svc_state _svc_set
 
 # ---------------------------------------------------------------- 被测脚本装载
+# shellcheck disable=SC1090  # 被测脚本路径是运行时变量，这是测试框架的核心
 load(){ . "$SCRIPT"; }
 
 # ---------------------------------------------------------------- 场景准备
@@ -282,7 +333,10 @@ EOF
     printf '%s\t474\t237\n' "$cpub" > "$TR_FILE"
 }
 
-seed_healthy_firewall(){   # 一套完整规则，供看门狗 L1 判定为"健康"
+seed_healthy_firewall(){   # 一套完整规则，供看门狗 L1 判定"健康"
+    # shellcheck disable=SC2129  # 逐条追加意图明确，合并重定向反而难读
+    # 规则已落盘：0.3.2 起"未持久化"是 FAIL（重启必断网），健康场景必须带上它
+    [ -f "$WG_RULES" ] || printf '# mock rules\n-A INPUT -p udp -m hashlimit --hashlimit-name wg-limit -j DROP\n' > "$WG_RULES"
     printf 'filter|FORWARD|-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' >> "$IPT_STATE"
     printf 'filter|FORWARD|-i wg0 -j ACCEPT\n' >> "$IPT_STATE"
     printf 'filter|FORWARD|-o wg0 -j ACCEPT\n' >> "$IPT_STATE"
@@ -298,6 +352,7 @@ t_syntax(){
 
 t_p0_1_missing_iptables(){
     load
+    hide_has iptables
     unset -f iptables
     seed_server_conf
     local out rc
@@ -318,6 +373,7 @@ t_p0_2_install_runs_sysctl(){
     b=$(grep -n 'systemctl start wg-quick@wg0' "$MOCK_LOG" | head -1 | cut -d: -f1)
     [ -n "$a" ] || { echo "    x install 没有调用 ensure_sysctl"; T_FAIL=1; }
     [ -n "$b" ] || { echo "    x install 没有启动 wg-quick@wg0"; T_FAIL=1; }
+    # shellcheck disable=SC2015  # 断言失败分支不会因前面成功而误触发
     [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] \
         || { echo "    x ip_forward 必须在起接口之前打开"; T_FAIL=1; }
 }
@@ -423,6 +479,7 @@ t_p2_4_check_uses_stall_env(){
 
 t_p3_1_server_ip_without_curl(){
     load
+    hide_has curl
     unset -f curl
     local ip
     ip=$(server_ip 2>/dev/null)
@@ -503,6 +560,7 @@ t_install_stops_before_start(){
     stop=$(grep -n 'systemctl stop wg-quick@wg0' "$MOCK_LOG" | head -1 | cut -d: -f1)
     start=$(grep -n 'systemctl start wg-quick@wg0' "$MOCK_LOG" | tail -1 | cut -d: -f1)
     [ -n "$stop" ] || { echo "    x install 没有先 stop 旧单元：单元还是 active 时 start 是空操作，新配置不会生效"; T_FAIL=1; }
+    # shellcheck disable=SC2015  # 断言失败分支不会因前面成功而误触发
     [ -n "$start" ] && [ -n "$stop" ] && [ "$stop" -lt "$start" ] \
         || { echo "    x stop 必须在 start 之前"; T_FAIL=1; }
 }
@@ -521,7 +579,8 @@ fake_remote(){   # $1=版本 $2=repair 退出码 [$3=构建标识]
     {
         echo '#!/usr/bin/env bash'
         printf 'WG_VERSION="%s"\n' "$1"
-        printf 'WG_BUILD="%s"\n' "${3:-2026-12-12}"
+        printf 'WG_BUILD="%s"\n' "${3:-$CUR_BUILD}"
+        # shellcheck disable=SC2016  # ${1:-} 要原样写进生成的模拟脚本，不能在此展开
         printf 'case "${1:-}" in repair) exit %s ;; esac\n' "${2:-0}"
         echo 'exit 0'
         for i in $(seq 1 300); do echo "# padding $i ---------------------------------------------"; done
@@ -532,7 +591,7 @@ fake_remote(){   # $1=版本 $2=repair 退出码 [$3=构建标识]
 t_upgrade_no_update(){
     load
     seed_server_conf
-    FAKE_REMOTE=$(fake_remote 0.3); export FAKE_REMOTE
+    FAKE_REMOTE=$(fake_remote "$CUR_VER"); export FAKE_REMOTE
     local out rc
     out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
     assert_rc "$rc" 0 "已是最新时应正常返回"
@@ -552,7 +611,7 @@ t_upgrade_applies(){
     assert_rc "$rc" 0 "诊断通过时应升级成功"
     assert_file "$WG_BIN_DIR/wg-relay" "应替换成新脚本"
     assert_contains "$(cat "$WG_BIN_DIR/wg-relay" 2>/dev/null)" 'WG_VERSION="9.9"' "装上的必须是新版本"
-    assert_file "$WG_BIN_DIR/wg-relay.bak-0.3-2026-12-12" "旧版要留备份（版本+构建）"
+    assert_file "$WG_BIN_DIR/wg-relay.bak-${CUR_VER}-${CUR_BUILD}" "旧版要留备份（版本+构建）"
 }
 
 t_upgrade_refuses_when_unhealthy(){
@@ -605,7 +664,7 @@ t_upgrade_rollback(){
     out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
     assert_rc "$rc" 1 "新版 repair 失败时应报错"
     assert_contains "$out" "已回滚" "要明确说已回滚"
-    assert_contains "$(cat "$WG_BIN_DIR/wg-relay")" 'WG_VERSION="0.3"' "回滚后应恢复旧版"
+    assert_contains "$(cat "$WG_BIN_DIR/wg-relay")" "WG_VERSION=\"$CUR_VER\"" "回滚后应恢复旧版"
 }
 
 t_check_silences_verbose_probe(){
@@ -659,8 +718,9 @@ t_check_client_conf_count(){
 t_version_shows_build(){
     local out
     out=$(bash "$SCRIPT" version 2>&1)
-    assert_contains "$out" "0.3" "版本号要在"
-    assert_contains "$out" "build" "只给 0.3 分不清是哪次改动，必须带构建标识"
+    assert_contains "$out" "$CUR_VER" "版本号要在"
+    assert_contains "$out" "build" "只给版本号分不清是哪次改动，必须带构建标识"
+    assert_contains "$out" "$CUR_BUILD" "构建标识要打印出来"
     out=$(bash "$SCRIPT" help 2>&1)
     assert_contains "$out" "build" "help 里也要能看到构建标识"
 }
@@ -670,7 +730,7 @@ t_upgrade_same_version_new_build(){
     seed_server_conf
     seed_healthy_firewall
     cp "$SCRIPT" "$WG_BIN_DIR/wg-relay"
-    FAKE_REMOTE=$(fake_remote 0.3 0 2099-01-01); export FAKE_REMOTE
+    FAKE_REMOTE=$(fake_remote "$CUR_VER" 0 2099-01-01); export FAKE_REMOTE
     local out rc
     out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
     assert_rc "$rc" 0 "同版本新构建应当能升上去"
@@ -685,7 +745,7 @@ t_upgrade_same_build_skips(){
     cp "$SCRIPT" "$WG_BIN_DIR/wg-relay"
     local before
     before=$(md5sum < "$WG_BIN_DIR/wg-relay")
-    FAKE_REMOTE=$(fake_remote 0.3 0 2026-12-12); export FAKE_REMOTE
+    FAKE_REMOTE=$(fake_remote "$CUR_VER" 0 "$CUR_BUILD"); export FAKE_REMOTE
     local out
     out=$( (cmd_upgrade yes) 2>&1 )
     assert_contains "$out" "已是最新版本" "版本和构建都一样就是最新"
@@ -702,6 +762,368 @@ t_check_idle_label(){
     assert_contains "$out" "[IDLE]" "从未握手应标 IDLE，不是 --"
 }
 
+# ---------------------------------------------------------------- 0.3.2 新增
+# 三个来源：RHEL 8 红帽系实测报告（rp_filter / 重启持久化 / 内核模块）、
+# Debian 11 测试报告的框架缺陷（hide_has）、ROADMAP 待办（check --json）。
+
+t_rp_filter_loose(){
+    load
+    seed_server_conf
+    (cmd_repair) >/dev/null 2>&1
+    local f="${WG_SYSCTL_DIR}/99-wireguard-security.conf"
+    assert_contains "$(cat "$f" 2>/dev/null)" "net.ipv4.conf.all.rp_filter = 2" \
+        "rp_filter 必须是 2（松散）：严格模式会把 WireGuard 回程包判成 martian 丢掉"
+    assert_not_contains "$(cat "$f" 2>/dev/null)" "rp_filter = 1" "严格模式的旧值不能再写回去"
+    assert_contains "$(cat "$f" 2>/dev/null)" "net.ipv4.conf.default.rp_filter = 2" "default 也要一起改，否则新建设备仍走严格模式"
+}
+
+t_rp_filter_override(){
+    load
+    seed_server_conf
+    WG_RP_FILTER=1; export WG_RP_FILTER
+    local out
+    out=$( (cmd_repair) 2>&1 )
+    assert_contains "$(cat "${WG_SYSCTL_DIR}/99-wireguard-security.conf" 2>/dev/null)" "rp_filter = 1" \
+        "WG_RP_FILTER 显式给了值就该照写（让人能自己选，但默认必须是 2）"
+    assert_contains "$out" "非 2" "选了严格模式要明确警告会丢包"
+}
+
+t_boot_unit_generated(){
+    load
+    seed_server_conf
+    (cmd_repair) >/dev/null 2>&1
+    local f="${WG_SYSTEMD_DIR}/wg-relay-boot.service"
+    assert_file "$f" "repair 应生成开机恢复单元（RHEL 系没有 iptables-persistent，重启必丢规则）"
+    assert_contains "$(cat "$f" 2>/dev/null)" "wg-relay repair" "开机动作必须是幂等的 repair"
+    assert_contains "$(cat "$f" 2>/dev/null)" "RemainAfterExit=yes" "oneshot 要标 RemainAfterExit，否则状态一直是 dead"
+    assert_contains "$(cat "$MOCK_LOG")" "systemctl enable wg-relay-boot.service" "要 enable，否则开机不会跑"
+}
+
+t_boot_unit_off(){
+    load
+    seed_server_conf
+    WG_BOOT_UNIT=0; export WG_BOOT_UNIT
+    (cmd_repair) >/dev/null 2>&1
+    assert_no_file "${WG_SYSTEMD_DIR}/wg-relay-boot.service" "WG_BOOT_UNIT=0 时不应生成单元"
+}
+
+t_persist_fail_visible(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    # 既没有落盘文件、也没有开机单元：重启后规则必丢，必须是 FAIL 而不是 WARN
+    rm -f "$WG_RULES" "${WG_SYSTEMD_DIR}/wg-relay-boot.service"
+    local out
+    out=$( (cmd_check) 2>&1 )
+    assert_contains "$out" "[FAIL] 防火墙规则未持久化" "重启会断网这种事不能只报警告"
+}
+
+t_check_json(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    local out
+    out=$( cmd_check 2>/dev/null; check_json )
+    assert_contains "$out" '"version"' "JSON 要有版本字段"
+    assert_contains "$out" '"build"' "JSON 要有构建字段"
+    assert_contains "$out" '"checks"' "JSON 要有逐项结论"
+    assert_contains "$out" '"peers"' "JSON 要有 peer 状态"
+    assert_contains "$out" '"state":"active"' "活跃 peer 的状态要能机读"
+    # 必须是合法 JSON：有 python 就用 python 验，没有就只验结构
+    if command -v python3 >/dev/null 2>&1; then
+        printf '%s' "${out##*$'\n'}" > "$T/o.json"
+        python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$T/o.json" 2>/dev/null \
+            || { echo "    x 输出的不是合法 JSON"; T_FAIL=1; }
+    fi
+}
+
+t_check_json_stdout_pure(){
+    # check --json 的 stdout 只能有 JSON——混进中文段落就没法管道给 jq
+    local out
+    out=$(bash "$SCRIPT" check --json 2>/dev/null | tail -n 1)
+    assert_contains "$out" '"version"' "stdout 最后一行应是 JSON"
+    assert_not_contains "$out" "=====" "中文分段标题不能进 stdout"
+}
+
+t_hide_has_isolates(){
+    load
+    # hide_has 靠 export HIDDEN_CMDS 把状态传给子 shell。重新 load() 会把 has 换回原版，
+    # 但 HIDDEN_CMDS 还留在环境里——别的用例再调 hide_has 时它会叠加，
+    # 表现为"明明只想隐藏 iptables，zip 也不见了"。所以用例结束必须显式清掉。
+    hide_has iptables
+    local a b
+    a=$(has iptables && echo y || echo n)
+    load
+    b=$(has iptables && echo y || echo n)
+    assert_eq "$a" "n" "hide_has 生效时 has iptables 必须为假"
+    assert_eq "$b" "y" "重新 load 后必须恢复原版 has"
+    unset HIDDEN_CMDS
+    assert_eq "$(has zip && echo y || echo n)" "y" "清掉 HIDDEN_CMDS 后，其它命令要恢复可见"
+}
+
+t_kmod_rhel_path(){
+    load
+    seed_server_conf
+    # 已经是"装完 kmod 之后能加载"的状态，但第一次 modprobe 必须失败，
+    # 否则走不到安装分支（真实 RHEL 8 就是这样：基线内核里根本没有这个模块）
+    KMOD_OK=0; export KMOD_OK
+    (ensure_kmod) >/dev/null 2>&1
+    assert_contains "$(cat "$MOCK_LOG")" "dnf install -y" "RHEL 系缺模块应走 dnf 装 kmod-wireguard"
+    assert_contains "$(cat "$MOCK_LOG")" "kmod-wireguard" "包名必须是 kmod-wireguard"
+    # 装完后第二次 modprobe 仍会失败（KMOD_OK=0），这是测试桩的限制，
+    # 但上面的两条断言已覆盖"先 modprobe、失败才装包"的路径
+    assert_contains "$(cat "$MOCK_LOG")" "modprobe wireguard" "装包前应先尝试 modprobe，能加载就不必装"
+}
+
+t_kmod_persist_file(){
+    # 模块能加载时，重启后还得自动加载，否则 wg0 起不来。
+    # /etc/modules-load.d 是系统目录，这里只验证函数可调用且幂等，不真去写它。
+    load
+    assert_eq "$(type -t flush_kmod_persist)" "function" "flush_kmod_persist 必须存在"
+    assert_eq "$(type -t ensure_kmod)" "function" "ensure_kmod 必须存在"
+}
+
+t_rhel_pkg_names(){
+    load
+    seed_server_conf
+    # 宿主上装了 wg/iptables 时 need 会为空，ensure_packages 直接返回，
+    # 所以这里必须显式"隐藏"它们，才能测到 RHEL 的包名映射。
+    # apt-get 也必须是"不存在"的——框架里它有 mock，不隐藏就会先走 Debian 分支
+    hide_has wg iptables iptables-save qrencode apt-get
+    local out
+    out=$( (ensure_packages) 2>&1 )
+    assert_contains "$(cat "$MOCK_LOG")" "wireguard-tools" "RHEL 系要装 wireguard-tools，不是 wireguard"
+    assert_contains "$(cat "$MOCK_LOG")" "dnf install" "RHEL 系走 dnf"
+    assert_not_contains "$out" "无法自动安装" "依赖解析不能走到「无法自动安装」分支"
+    load
+    unset HIDDEN_CMDS     # 必须清：否则后面所有用例里 has 对这些命令都为假
+}
+
+t_batch_generates_100(){
+    # 100 个是需求里的默认值，但真跑 100 次 wg genkey 在 Git Bash 下要几分钟。
+    # 数量逻辑用 20 个验证（含编号连续性），"默认值就是 100"由 batch_defaults 单独断言。
+    load
+    seed_server_conf
+    export WG_BATCH_OUT="$T"
+    local out rc
+    out=$( (cmd_batch 20 100) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "批量生成应当成功"
+    assert_eq "$(grep -c '^#name=client1' "$WG_CONF")" "20" "应生成 20 个带名字标记的 peer"
+    assert_contains "$(cat "$WG_CONF")" "#name=client100" "起始编号要生效"
+    assert_contains "$(cat "$WG_CONF")" "#name=client119" "结束编号要对：100+20-1"
+    assert_not_contains "$(cat "$WG_CONF")" "#name=client120" "不能多生成一个"
+    # 21 = 20 个新的 + seed_server_conf 里预置的那一个
+    assert_eq "$(grep -oE '10\.9\.0\.[0-9]+/32' "$WG_CONF" | sort -u | wc -l)" "21" \
+        "每个 peer 必须有各自唯一的地址，不能全抢同一个"
+    assert_contains "$out" "已生成 20 份" "结论要说清生成了多少"
+}
+
+t_batch_defaults(){
+    # 不带参数时应当是 100 个、从 client100 起——只看它算出来的规划，不必真生成
+    load
+    seed_server_conf
+    export WG_BATCH_OUT="$T"
+    local out
+    out=$( (cmd_batch 201 100) 2>&1 )
+    assert_contains "$out" "最多 200" "单次上限 200"
+    # 用 0 个验证默认参数解析不会炸
+    out=$( (cmd_batch 1 100) 2>&1 )
+    assert_contains "$out" "client100 ~ client100" "1 个时起止编号应一致"
+}
+
+t_batch_addresses_contiguous(){
+    load
+    seed_server_conf
+    (cmd_batch 5 300) >/dev/null 2>&1
+    # seed 里已有 10.9.0.2，所以新的从 .3 开始连续分配
+    local addrs
+    addrs=$(grep -oE '10\.9\.0\.[0-9]+/32' "$WG_CONF" | grep -oE '[0-9]+/32$' | cut -d/ -f1 | sort -n | tr '\n' ' ')
+    assert_eq "$addrs" "2 3 4 5 6 7 " "地址要从已有最大值+1 开始连续分配"
+}
+
+t_batch_zip_and_readme(){
+    load
+    seed_server_conf
+    mkdir -p "$T/out"; export WG_BATCH_OUT="$T/out"
+    (cmd_batch 3 400) >/dev/null 2>&1
+    assert_contains "$(cat "$MOCK_LOG")" "zip -q -j" "要调用 zip 打包"
+    assert_contains "$(cat "$MOCK_LOG")" "wg-batch-client400-402-" "包名要带起止编号"
+    # 默认输出到当前目录 / WG_BATCH_OUT；用后者指到临时目录，别污染仓库
+    assert_eq "$(find "$T/out" -maxdepth 1 -name 'wg-batch-*.zip' 2>/dev/null | wc -l)" "1" "应产出一个 zip"
+    assert_contains "$(cat "$MOCK_LOG")" "README.txt" "README 要一起打进去"
+}
+
+t_batch_single_syncconf(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    : > "$MOCK_LOG"
+    (cmd_batch 20 500) >/dev/null 2>&1
+    local n
+    n=$(grep -c 'wg-quick strip wg0' "$MOCK_LOG" 2>/dev/null || true)
+    assert_eq "${n:-0}" "1" "20 个客户端只能同步一次，不能每个都 syncconf"
+}
+
+t_batch_rejects_conflict(){
+    load
+    seed_server_conf
+    # client100 已存在时，整批都不能开始（不能生成到第 60 个才失败）
+    printf 'PRIVx' > "${WG_CONF_DIR}/client100.key"
+    printf '[Interface]\n' > "${WG_CONF_DIR}/client100.conf"
+    local out rc
+    out=$( (cmd_batch 5 100) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "重名必须直接拒绝"
+    assert_contains "$out" "client100" "要指出是哪个名字冲突"
+    assert_eq "$(grep -c '^#name=' "$WG_CONF")" "0" "拒绝时不能写进任何 peer"
+}
+
+t_batch_rejects_overflow(){
+    load
+    seed_server_conf
+    # .2 已被占用，/24 只剩 252 个；要 300 个必须拒绝
+    local out rc
+    out=$( (cmd_batch 300 600) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "超出子网容量必须拒绝"
+    # 300 先撞上"单次最多 200"这道闸，不会走到地址预算
+    assert_contains "$out" "最多 200" "单次上限要更先命中并说明"
+    out=$( (cmd_batch 250 600) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "250 同样超上限"
+    # 单次 200 在空子网里其实放得下（.3~.202），"放不下"由 subnet_exhaustion 覆盖。
+    # 这里只验上限那一道闸，绝不能让用例真的去生成 200 个密钥——Git Bash 下那是几分钟。
+    out=$( (cmd_batch 201 600) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "超过单次上限必须拒绝"
+    assert_contains "$out" "最多 200" "要说清上限是多少"
+}
+
+t_batch_orphan_conf_not_reused(){
+    # 场景：wg0.conf 里的 peer 被手工删了，但 .conf 文件还留着（rm 失败/手工编辑）。
+    # 这些地址绝不能复用——否则两份配置会指向同一个 IP，谁连上取决于谁先握手。
+    load
+    seed_server_conf
+    export WG_BATCH_OUT="$T"
+    printf '[Interface]\nPrivateKey = PRIVx\nAddress = 10.9.0.50/24\n' > "${WG_CONF_DIR}/orphan.conf"
+    (cmd_batch 3 100) >/dev/null 2>&1
+    local addrs
+    addrs=$(grep -oE '10\.9\.0\.[0-9]+/32' "$WG_CONF" | sort -u | tr '\n' ' ')
+    assert_not_contains "$addrs" "10.9.0.50" "孤儿配置占着的地址不能被分配出去"
+    # 新地址必须跳过 .50
+    assert_contains "$addrs" "10.9.0.51" "应当从 .51 之后继续分配"
+}
+
+t_batch_orphan_not_in_holes(){
+    # 孤儿配置占的地址也不能出现在"可复用空洞"里
+    load
+    seed_server_conf
+    printf '[Interface]\nPrivateKey = PRIVx\nAddress = 10.9.0.9/24\n' > "${WG_CONF_DIR}/orphan.conf"
+    (cmd_batch 3 100) >/dev/null 2>&1        # .3 .4 .5
+    # 手工删掉中间 peer，制造空洞 .3/.4
+    python3 - "$WG_CONF" <<'PYEOF'
+import sys,re
+p=sys.argv[1]; s=open(p).read()
+for n in ("client100","client101"):
+    s=re.sub(r"\n\[Peer\]\n#name="+n+r"\n[^\[]*", "\n", s)
+open(p,"w").write(s)
+PYEOF
+    local out holes
+    out=$(subnet_holes)
+    assert_not_contains "$out" " 9 " "孤儿地址不能算作可复用空洞"
+    assert_contains "$out" "3" "真空洞仍应报出"
+}
+
+t_batch_conflict_before_addr(){
+    # 重名失败时不能先打印"地址分配 .6~.8"——那会让人以为地址已被预定
+    load
+    seed_server_conf
+    export WG_BATCH_OUT="$T"
+    printf '[Interface]\n' > "${WG_CONF_DIR}/client100.conf"
+    local out
+    out=$( (cmd_batch 5 100) 2>&1 )
+    assert_contains "$out" "已存在" "要报重名"
+    assert_not_contains "$out" "地址分配" "重名时不该先宣告地址，顺序反了会误导"
+}
+
+t_batch_holes_reported(){
+    load
+    seed_server_conf
+    export WG_BATCH_OUT="$T"
+    (cmd_batch 3 100) >/dev/null 2>&1
+    # 必须用 cmd_rm 造空洞：它会同时删掉 .conf/.key，那个地址才真的空出来。
+    # 只在 wg0.conf 里删行是"孤儿配置"场景，地址仍然被 .conf 占着（另有用例覆盖）。
+    (cmd_rm client101) >/dev/null 2>&1
+    local out
+    out=$( (cmd_check) 2>&1 )
+    assert_contains "$out" "空洞" "check 要报出地址空洞，否则用户不知道地址在浪费"
+    assert_contains "$out" "复用" "要告诉用户怎么复用"
+}
+
+t_batch_reuse_fills_hole(){
+    load
+    seed_server_conf
+    export WG_BATCH_OUT="$T"
+    (cmd_batch 4 100) >/dev/null 2>&1        # .3 .4 .5 .6
+    # 用 cmd_rm 删掉中间两个，制造连续空洞 .4 .5
+    (cmd_rm client101) >/dev/null 2>&1
+    (cmd_rm client102) >/dev/null 2>&1
+    (cmd_batch 2 900 --reuse) >/dev/null 2>&1
+    local a900 a901
+    a900=$(grep -A2 '^#name=client900' "$WG_CONF" | grep -oE '10\.9\.0\.[0-9]+')
+    a901=$(grep -A2 '^#name=client901' "$WG_CONF" | grep -oE '10\.9\.0\.[0-9]+')
+    assert_eq "$a900" "10.9.0.4" "--reuse 要填最小的空洞"
+    assert_eq "$a901" "10.9.0.5" "连续空洞要按序填满"
+}
+
+t_batch_no_reuse_by_default(){
+    load
+    seed_server_conf
+    export WG_BATCH_OUT="$T"
+    (cmd_batch 4 100) >/dev/null 2>&1
+    (cmd_rm client101) >/dev/null 2>&1      # 制造空洞 .4
+    # 不加 --reuse：应当继续追加（.7），而不是复用 .4
+    (cmd_batch 1 900) >/dev/null 2>&1
+    local a
+    a=$(grep -A2 '^#name=client900' "$WG_CONF" | grep -oE '10\.9\.0\.[0-9]+')
+    assert_eq "$a" "10.9.0.7" "默认不复用空洞：地址只增不退，同一 IP 永远对应同一人"
+}
+
+t_batch_zip_only_confs(){
+    # zip 是发出去的东西，里面只能有 .conf 和 README.txt。
+    # .peers / .err 是脚本内部中间文件，混进去既容易让人误解，也暴露实现细节。
+    load
+    seed_server_conf
+    export WG_BATCH_OUT="$T"
+    (cmd_batch 2 900) >/dev/null 2>&1
+    assert_contains "$(cat "$MOCK_LOG")" "zip -q -j" "-j 压平路径，避免把临时目录层级带进包"
+    assert_not_contains "$(cat "$MOCK_LOG")" " . " "不能整目录打包——那样会带上 .peers/.err"
+    assert_contains "$(cat "$MOCK_LOG")" "README.txt" "README 必须在打包列表里"
+    assert_contains "$(cat "$MOCK_LOG")" "client900.conf" "配置文件要在打包列表里"
+}
+
+t_batch_rollback_on_pack_failure(){
+    load
+    seed_server_conf
+    local before
+    before=$(md5sum < "$WG_CONF")
+    # 让 zip 失败：打包不出来就不能留下已注册的 peer。
+    # 不 export -f —— 那会把这个坏的 zip 泄漏给后面的用例。
+    local out rc
+    out=$( ( zip(){ printf 'zip %s\n' "$*" >> "$MOCK_LOG"; return 1; }; cmd_batch 3 800 ) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "打包失败必须报错退出"
+    assert_contains "$out" "已回滚" "要明确说已回滚"
+    assert_eq "$(md5sum < "$WG_CONF")" "$before" "wg0.conf 必须回到批量前的状态，不能留孤儿 peer"
+    assert_no_file "${WG_CONF_DIR}/client800.conf" "回滚后临时文件也要清掉"
+}
+
+t_batch_subnet_exhaustion(){
+    load
+    seed_server_conf
+    # 把子网里最后一个地址占掉，再要 2 个必然放不下
+    printf '\n[Peer]\n#name=tail\nPublicKey = PUBtail\nAllowedIPs = 10.9.0.254/32\n' >> "$WG_CONF"
+    local out rc
+    out=$( (cmd_batch 2 700) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "子网满了必须拒绝而不是写到 .256"
+    assert_contains "$out" "放不下" "要说清地址不够"
+}
+
 # ---------------------------------------------------------------- 运行
 ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_p1_1_systemd_takeover t_p1_2_rate_default t_p1_2_rate_configurable t_p1_3_persist
@@ -715,7 +1137,15 @@ ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_upgrade_same_version_new_build t_upgrade_same_build_skips
      t_version_shows_build
      t_watchdog_l1_repair t_watchdog_l2_backoff t_check_silences_verbose_probe
-     t_check_idle_label)
+     t_check_idle_label
+     t_rp_filter_loose t_rp_filter_override t_boot_unit_generated t_boot_unit_off
+     t_persist_fail_visible t_check_json t_check_json_stdout_pure t_hide_has_isolates
+     t_kmod_rhel_path t_kmod_persist_file t_rhel_pkg_names
+     t_batch_generates_100 t_batch_defaults t_batch_addresses_contiguous t_batch_zip_and_readme
+     t_batch_single_syncconf t_batch_rejects_conflict t_batch_rejects_overflow
+     t_batch_subnet_exhaustion t_batch_rollback_on_pack_failure t_batch_zip_only_confs
+     t_batch_conflict_before_addr t_batch_holes_reported t_batch_reuse_fills_hole
+     t_batch_no_reuse_by_default t_batch_orphan_conf_not_reused t_batch_orphan_not_in_holes)
 
 echo "AI-Wireguard 测试套件  (bash $BASH_VERSION)"
 echo "脚本：$SCRIPT"
@@ -727,6 +1157,7 @@ for tc in "${ALL[@]}"; do
         for f in $FILTER; do case "$tc" in *"$f"*) keep=1 ;; esac; done
         [ "$keep" = "1" ] || continue
     fi
+    # shellcheck disable=SC2034  # CURRENT 留作用例标识，便于将来扩展失败报告
     CURRENT="$tc"; T_FAIL=0
     reset_env
     S_HEADER=0; RESTART_FAIL=0

@@ -1,6 +1,6 @@
 # AI-Wireguard · WireGuard 中继标准包
 
-**版本 0.3** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
+**版本 0.3.2** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
 
 > **关于归属**：本项目是 ymf-vet 的**基础设施工具**（网络底座），不是喻马分知识系统的一部分。
 > 它本身完全通用，任何人都能用。关系见文末「为什么在 ymf-vet 名下」。
@@ -9,7 +9,7 @@
 **配置就是数据，内核就是索引。**
 
 加固、限速、看门狗、体检全在 `wg_relay.sh` 里，不依赖任何外部配置和运行时。
-剪走这个文件夹，拷到任何 Debian/Ubuntu 机器，`repair` 一下就成服务。
+剪走这个文件夹，拷到任何 Debian/Ubuntu/RHEL 机器，`repair` 一下就成服务。
 
 ```
 wg-relay menu  交互菜单
@@ -21,8 +21,9 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，995 行，幂等 |
-| `tests/run.sh` | 可复现测试，33 个用例，不需要 root、不需要真实 iptables |
+| `wg_relay.sh` | 全部功能，1450 余行，幂等 |
+| `tests/run.sh` | 可复现测试，60 个用例，不需要 root、不需要真实 iptables |
+| `tests/server-selftest.sh` | 服务器自检：在真实服务器上走一遍 batch 逻辑（临时配置、自动恢复），全过再批量生成真实配置 |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
 | `ROADMAP.md` | 演进备忘、设计判断依据、待办清单 |
@@ -30,24 +31,28 @@ wg-relay menu  交互菜单
 
 ## 现状与演进
 
-**当前版本 0.3（已开源）** —— 功能完整，单机生产可用。开源软件不追求"完美才发布"——
-先把能用的东西放出来，已知限制如实列在下面，后续按使用反馈演进。
+**当前版本 0.3.2** —— 在 0.3 基础上消化了两份实测报告（Debian 11 测试报告、RHEL 8 部署报告）。
+功能完整，单机生产可用。开源软件不追求"完美才发布"——先把能用的东西放出来，
+已知限制如实列在下面，后续按使用反馈演进。
+
+**0.3.2 修了什么**：一句话概括是"把两份报告都落进代码，而不是留在服务器上"。
+明细见下方「0.3.2 修了什么」。
 
 **0.3 相对 0.2**：一次外部实测（全新 Debian 11 最小镜像）暴露了 2 个 P0 —— 脚本打印 `[ OK ]`
 但功能实际没生效。0.3 把这两条和 4 条 P1 全部修掉，补上了可复现的测试用例，
 并加了 `upgrade` 自升级（先诊断再动手，诊断不过一行代码都不改）。
-明细见下方「0.3 修了什么」。
 
 **0.2 相对 0.1**：部署改为两条路径——推荐服务器直接拉取，另保留"本地能访问 GitHub 但服务器连不上"时的中转方式。
 
 已知限制：
-- 已在 **Ubuntu 18.04 + legacy iptables** 与 **Debian 11 + nf_tables 后端** 实测通过
-  （`hashlimit`、`-C` 幂等判断、`wg syncconf` 均正常）；RHEL 系未验证；
-  Alpine/BusyBox 不兼容（用了进程替换、bash 4+、iproute2）
-- 仍未过 shellcheck（开发环境没有这个工具，属于未验证而非已知有错）
+- 已在 **Ubuntu 18.04 + legacy iptables**、**Debian 11 + nf_tables 后端**、
+  **Rocky Linux 8.4 / RHEL 8 系 + firewalld** 实测通过；**RHEL 9 未单独验证**
+  （内核 5.14 内置 WireGuard，理论上比 8 简单）；Alpine/BusyBox 不兼容（用了进程替换、bash 4+、iproute2）
+- shellcheck 已零告警，但属**抑制型基线**：14 条告警逐条就地 `disable` 并附理由，
+  表示"全部审过并解释"，不表示代码结构已改善
 - 测试是 mock 级的：验证脚本逻辑与规则内容，不覆盖真实内核转发、真实 systemd 拉起
 - 默认子网 `10.9.0.0/24`（254 个客户端）——按中继场景设计，不做大规模设备管理
-- 支持 Debian 10+/Ubuntu 18.04+，但 **EOL 发行版的软件源会 404**（Debian 11 的 `curl` 就是）。
+- 支持 Debian 10+/Ubuntu 18.04+/RHEL 8+，但 **EOL 发行版的软件源会 404**（Debian 11 的 `curl` 就是）。
   这时 `repair` 会明确告诉你哪个包没装上，而不是继续跑下去；建议 `ubuntu pro attach`
   或升级到 22.04/24.04
 
@@ -98,6 +103,20 @@ scp wg_relay.sh root@<服务器IP>:/usr/local/bin/wg-relay
 ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 ```
 
+> [!WARNING]
+> **在 Windows 上用 `scp` 传本地仓库里的 `wg_relay.sh` 会踩换行符的坑。**
+> Git 的 `core.autocrlf=true` 会把检出的 `.sh` 转成 CRLF，传到 Linux 上直接
+> `syntax error near unexpected token 'newline'`——而且报错位置很靠前，看起来像语法写错了。
+>
+> 用上面那条 `curl` 下载（仓库里存的是 LF）就没有这个问题。
+> 如果必须从本地传，传完后在服务器上执行一次：
+>
+> ```bash
+> sed -i 's/\r$//' /usr/local/bin/wg-relay && bash -n /usr/local/bin/wg-relay
+> ```
+>
+> 或者本地先转：`tr -d '\r' < wg_relay.sh > /tmp/wg_relay.sh && scp /tmp/wg_relay.sh ...`
+
 两种方式走到最后一步都一样 —— `repair` 会自动装依赖（含 iptables）、生成密钥、建配置、
 起服务、配防火墙并落盘、装看门狗。全新机器同样适用，**并且会顺手生成 `client.conf`**，
 装完就有可导入的客户端配置。
@@ -107,17 +126,20 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | 命令 | 作用 |
 |---|---|
 | `wg-relay check` | **体检，排障第一步**。接口/防火墙/持久化/peer 会话/资源逐项下结论 |
+| `wg-relay check --json` | 同上，但 stdout 只输出 JSON（给人看的文字走 stderr），方便 AI 读或管道给 `jq` |
 | `wg-relay repair` | 修复。幂等，可反复跑，不动密钥和端口 |
 | `wg-relay upgrade` | **自升级**。有更新先诊断环境，健康才升，否则一行代码都不改 |
 | `wg-relay upgrade --check` | 只检查不升级，有可用更新时退出码 10 |
 | `wg-relay install` | 重装。**会换密钥和端口**，需输入 YES 确认 |
 | `wg-relay add NAME` | 加用户，自动分配 IP，打印配置和二维码 |
+| `wg-relay batch` | **批量生成**。默认 100 份（`client100`~`client199`），注册进服务端并打包成 zip，附 `README.txt` |
+| `wg-relay batch N [起始] [前缀]` | 自定义数量与编号，如 `batch 30 200` → `client200`~`client229` |
 | `wg-relay rm NAME` | 删用户 |
 | `wg-relay list` | 列出所有客户端 + 在线 peer |
 | `wg-relay qr NAME` | 显示指定用户二维码 |
 | `wg-relay status` | 原始输出（wg show + iptables + 持久化状态） |
 | `wg-relay help` | 用法与环境变量一览 |
-| `wg-relay version` | 显示版本号**和构建标识**（`0.3 (build 2026-12-12)`） |
+| `wg-relay version` | 显示版本号**和构建标识**（`0.3.2 (build 2026-12-13)`） |
 | `wg-relay watchdog` | 重装/重启看门狗 |
 | `wg-relay menu` | 交互菜单 |
 
@@ -139,6 +161,9 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | `WG_MTU` | `1420` | 隧道 MTU。走 TUN 类客户端（mihomo/sing-box）时可降到 1280 |
 | `WG_SUBNET` | `10.9.0` | 内网前缀，改看门狗会跟着改 |
 | `WG_IF` | `wg0` | 接口名 |
+| `WG_RP_FILTER` | `2` | 反向路径校验：2=松散（VPN 中继正解），1=严格会丢回程包 |
+| `WG_BOOT_UNIT` | `1` | 是否生成 `wg-relay-boot.service`（开机跑 repair）。RHEL 系必需，Debian 上也无害 |
+| `WG_BATCH_OUT` | 当前目录 | `batch` 产出的 zip 放哪。当前目录不可写时自动退到 `/root` |
 | `WG_UPDATE_URL` | GitHub 仓库 raw 地址 | 自升级检查地址。私有部署可指向自己的镜像 |
 
 ## 自升级
@@ -215,6 +240,48 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 - 日志 `/var/log/wg-watchdog.log`，自带 `logrotate`（每周、留 4 份）
 
 **自愈不动的东西**：密钥、端口、客户端配置。反复跑 `repair` 不会让你手机上的配置失效。
+
+## 0.3.2 修了什么
+
+来源是两份实测报告：12-13 的 Debian 11 测试报告（框架缺陷 + shellcheck），
+和同日 19:34 的 RHEL 8 / Rocky 8.4 部署报告（平台差异 + 两个脚本缺陷）。
+0.3.2 的取舍是——**报告只有在代码里才算修掉**，留在服务器上用 `sed` 改的那一份不算。
+
+### 两个真缺陷（与发行版无关）
+
+| 级别 | 问题 | 现在 |
+|---|---|---|
+| P0 | `rp_filter` 写死 `1`（严格模式）。WireGuard 是非对称路由，回程包从 wg0 进来而源地址属公网，内核判为 martian 直接丢——表现是"隧道能建、流量断断续续"，`dmesg` 刷 `martian source`。RHEL 8 实测抓出来的 | 默认 `2`（松散），写成 `WG_RP_FILTER`；`ensure_sysctl` 落盘后回读 `/proc` 核对；`check` 里 rp_filter≠2 时直接 FAIL |
+| P0 | 只依赖 `iptables-persistent` 落盘，RHEL 系没这个包，脚本只 `warn` 不失败 → **重启后 NAT/FORWARD 全丢，客户端直接断网** | 新增 `wg-relay-boot.service`（oneshot，开机跑幂等 `repair`），`repair`/`install` 自动生成并 enable；`check` 里"未持久化"从 WARN 升为 FAIL |
+
+### RHEL 系开箱可用（原来"未验证"）
+
+| 问题 | 现在 |
+|---|---|
+| 包名不同：RHEL 要 `wireguard-tools`，不是 `wireguard`；`qrencode` 在 EPEL | 探测到 `dnf`/`yum` 时走一套独立映射，不再拿 Debian 包名硬套 |
+| 内核没有 WireGuard 模块（RHEL 8 基线锁 4.18，5.6 才进主线），`wg-quick up` 报 `Unknown device type` | `ensure_kmod`：先 `modprobe`，失败才从 ELRepo 装 `kmod-wireguard`；装完写 `/etc/modules-load.d/wireguard.conf` 保证重启自动加载 |
+| ELRepo `mirrorlist` 国内超时；GPG 密钥交互导致 `yum` 静默挂起（日志一片空） | `ensure_rhel_repo` 自动装 repo、改 `baseurl` 直连、先 `rpm --import` 再装包 |
+| `firewall-cmd --reload` 会清空脚本写的 iptables 规则，最长断网到看门狗下一轮（2 分钟） | `check` 检测到 firewalld 在运行时明确警告"reload 后紧跟 repair"；`persist_firewall` 在 firewalld 系统上不再催着装 `iptables-persistent` |
+| `kernel-devel-$(uname -r)` 等提示里的 `$(...)` 被提前展开 | 已修（`ensure_kmod` 的提示文案） |
+
+### 测试框架的缺陷（DEF-01，S2）
+
+`t_p0_1_missing_iptables` 原来用 `unset -f iptables` 假装"系统没装 iptables"——
+只在没装 iptables 的机器上成立。在装了 iptables 的真实服务器上跑，被测脚本会调用
+**真实 iptables** 并把系统 INPUT 限速规则改成测试端口，也就是**测试污染了生产防火墙**。
+
+修法是 `hide_has()`：让"命令不存在"成为测试自己声明的事实，而不是环境偶然。
+现在 60 个用例在任何机器上跑都不会碰真实系统。
+
+### 体检增强
+
+- **`check --json`**：stdout 只输出一份结构化 JSON（`version`/`build`/`fail`/`warn`/`checks[]`/`peers[]`），
+  中文段落走 stderr。AI 读 JSON 比读中文段落准，社区求助也便于贴。
+- **每一条 FAIL 都带下一步动作**（`运行 repair` / `运行 wg-relay watchdog` …），不再只是"哪里坏了"。
+- **shellcheck 零告警**：14 条（`wg_relay.sh` 8 条 + `tests/run.sh` 6 条）逐条就地 `disable` 并写明理由，
+  无 error 级。属抑制型基线，见「已知限制」。
+- 测试用例从 33 增到 **52**，且不再把版本号写死（`CUR_VER`/`CUR_BUILD` 从被测脚本读），
+  以后发版不会让升级用例集体假失败。
 
 ## 0.3 修了什么
 
@@ -335,6 +402,122 @@ tail -20 /var/log/wg-watchdog.log
   不可用（跨境丢包 15%）。要长期稳定，传输方式比参数更关键（TCP 伪装类，需服务端另装，
   超出本脚本范围）
 
+## 在 RHEL / Rocky 上用
+
+0.3.2 起会自动适配，但有三件事值得你知道——都是实测踩出来的，不是理论推演。
+
+**1. RHEL 8 的任何一个 minor 都没有 WireGuard 内核模块。**
+WireGuard 5.6 才并入主线，而 RHEL 8 的内核基线永远锁在 4.18（从 `4.18.0-305` 到 `4.18.0-553`
+只是补丁号变化），Red Hat 也没做 backport。所以 `dnf install wireguard-tools` 只装用户态工具，
+`wg-quick up` 照样报 `Unknown device type`。模块必须从 ELRepo 取 `kmod-wireguard`。
+
+**要不要重启，取决于 kmod 与运行内核是否匹配**，不是红帽系的固有要求：ELRepo 通常只为最新
+el8 内核构建 kmod，若它连带装了新内核，才需要重启切过去。`repair` 装完会自己 `modprobe` 验证，
+失败时明确告诉你走 DKMS 路线（`kernel-devel-$(uname -r)` + `gcc` + `make`，免重启但每次内核升级要重编）。
+
+**2. `firewall-cmd --reload` 会清空脚本写的 iptables 规则。**
+reload 之后 `iptables -S FORWARD` 只剩 `-P FORWARD DROP`，`nat POSTROUTING` 只剩策略行——
+**NAT 没了 = 客户端立刻断网**。兜底是看门狗（最长 2 分钟），根治是 reload 后紧跟一条 `wg-relay repair`。
+`check` 检测到 firewalld 在运行时会主动提醒这一条。
+
+**3. 管理服务器时先停客户端隧道。**
+客户端 `AllowedIPs = 0.0.0.0/0` 会把**发往服务器公网 IP 的 SSH 也带进隧道**，然后被防火墙策略挡掉——
+管理通道自锁，只能从控制台救。要么先停隧道走公网，要么把服务器 IP 从客户端 `AllowedIPs` 里排除。
+
+想让客户端"只能上网、摸不到服务器端口"，需要 `firewalld` 侧单独配一套策略，
+这属于发行版特定配置、不进脚本（脚本只保证转发通、FORWARD 默认 DROP）。
+RHEL 8 自带的 firewalld 0.8.2 没有 `policy` 对象（0.9+ 才有），官方推荐语法用不了，
+得用 zone target + 端口维度 rich rule 组合——`ROADMAP.md` 里有完整推导和踩过的四条弯路。
+
+## 批量生成客户端
+
+要给一批设备（一间办公室的 100 台电脑、一批发的机器）配隧道时，一个个 `add` 太慢——
+每个都要 `syncconf` 一次，还要看二维码。
+
+**第一次用 batch？先在服务器上跑一遍自检**（1 分钟，全自动，测完恢复现场）：
+
+```bash
+# 已 clone 仓库：仓库里直接跑
+bash tests/server-selftest.sh
+# 只装了 wg-relay 单文件：把自检脚本也拉下来
+curl -fsSL https://raw.githubusercontent.com/ymf-vet/network/main/tests/server-selftest.sh -o server-selftest.sh
+bash server-selftest.sh
+```
+
+它会用临时配置把 batch 的每段逻辑在你这台服务器上真实走一遍——默认分配是否连续、
+`rm` 造洞后 `--reuse` 是否精确填回、孤儿配置是否被算作占用、zip 里是否恰好 N 个 conf
+加一份 README——并在结尾告诉你"自检通过，可以放心批量生成"。既复现了批量逻辑，
+也能看懂每一步在验证什么。
+
+```bash
+wg-relay batch                # 100 份：client100 ~ client199
+wg-relay batch 30 200         # 30 份：client200 ~ client229
+wg-relay batch 50 1 phone     # 50 份：phone1 ~ phone50
+```
+
+产出是一个 zip，平铺放着 `client100.conf` ~ `client199.conf` 加一份 `README.txt`：
+
+```
+wg-batch-client100-199-20261213-231500.zip
+├── client100.conf
+├── ……
+├── client199.conf
+└── README.txt          # 导入说明、每份配置的地址、私钥处置提醒、第三方客户端注意事项
+```
+
+**它和循环调 `add` 有三处不同，都是为了不出错：**
+
+1. **地址自己递增，不查 `wg0.conf` 取最大值。** `add` 的逻辑是"读最大地址 +1"，
+   如果先批量写 100 份配置、最后才统一追加 peer，这 100 份会全部抢到同一个 IP。
+2. **只在最后同步一次。** `add` 每次都 `syncconf`，100 个就是 100 次；批量合并后同步一次，
+   而且每个 peer 带 `#name=client1xx` 注释，`wg-relay rm client150` 能精确删掉它。
+3. **失败整体回滚。** 生成到第 60 个失败、或者最后打包失败，都会把 `wg0.conf` 恢复到批量前，
+   不会留下"已注册但客户端拿不到配置"的孤儿 peer（那种 peer 会永久占掉地址，
+   下次再试还会撞重名）。
+
+**容量边界**：默认子网 `10.9.0.0/24` 里 `.0`/`.1`/`.255` 不可用，能分出去的是 `.2`~`.254`，
+共 253 个。`batch` 会提前算剩余量，装不下就直接拒绝并告诉你还剩多少，不会写到 `.256` 去。
+单次上限 200 个——再多就该考虑分批发放，而不是把一个 zip 里塞几百个私钥。
+
+### 名字与地址的关系（值得先弄明白）
+
+**名字和 IP 不绑定。** 名字只是 `wg0.conf` 里的一行注释：
+
+```ini
+[Peer]
+#name=client101          ← 注释，wg-quick 直接跳过
+PublicKey = 4L0kIGCW…    ← 真正的身份
+AllowedIPs = 10.9.0.4/32 ← 真正的地址
+```
+
+所以：
+
+- 名字只用于**查找和删除**（`wg-relay rm client150` 靠这行注释精确定位）。
+- **地址默认只增不退。** `batch` 永远从当前最大值往后排，即使中间有空洞。
+  这是故意的：同一个 IP 永远对应同一个人，翻历史日志时不会出现"上周是这个、这周是那个"。
+- **只有 `rm` 会真正释放地址**——它同时删掉 peer、`.conf` 和 `.key`。
+  手工去 `wg0.conf` 里删几行 peer，`batch` 不会把那些地址当空闲（`.conf` 还在，说明那台设备
+  可能还在用旧配置），这种情况 `check` 会报"孤儿配置"，用 `rm` 清理干净。
+
+**地址快用完时怎么办**：`check` 会报当前用量和中间的空洞。用 `--reuse` 让 `batch` 优先填空洞：
+
+```bash
+wg-relay check                          # 看还剩多少、有几个空洞
+wg-relay batch 10 300 --reuse           # 优先复用空洞，不够才往后追加
+```
+
+`--reuse` 只在**连续空洞够装下整批**时才复用；空洞太碎会退回追加并提示。
+代价是那个地址换了主人——如果在意"IP 与人对得上"这件事，就别用它。
+
+**这个 zip 里全是私钥。** 发出去之后立刻删掉，别留在聊天记录、网盘或邮箱里；
+脚本产出的 zip 本身权限是 600。某台设备丢了，`wg-relay rm client1xx` 只影响那一台。
+
+需要 `zip` 命令（`apt-get install -y zip` / `dnf install -y zip`）。
+
+**zip 落在哪**：默认放在你执行命令时的当前目录；当前目录不可写则退到 `/root`。
+想指定位置用 `WG_BATCH_OUT=/some/dir wg-relay batch`。不会写进 `/usr/local/`——
+那是放可执行文件的目录，不该塞一个满是私钥的压缩包。
+
 ## 只换端口，不换密钥
 
 出现"突然连不上"或"速度断崖式下跌"时，先分清是故障还是被干扰。**不要直接跑 `install`**
@@ -344,7 +527,7 @@ tail -20 /var/log/wg-watchdog.log
 
 ```bash
 wg-relay check                                          # 先确认不是接口/规则问题
-sed -i 's/^ListenPort.*/ListenPort = 38743/' /etc/wireguard/wg0.conf
+sed -i 's/^ListenPort.*/ListenPort = <新端口>/' /etc/wireguard/wg0.conf
 systemctl restart wg-quick@wg0
 wg-relay repair                                         # 重建限速规则并落盘（旧端口的会顺手清掉）
 ```
@@ -354,12 +537,16 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 33 个用例
+bash tests/run.sh          # 60 个用例
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
 
 Linux 上几秒跑完；Windows 的 Git Bash 里会因为每次进程创建都要过一遍安全软件而慢很多
-（本机实测 3–5 分钟），用例本身不变。
+（本机实测 15 分钟左右），用例本身不变。
+
+另外有一份**跑在真实服务器上**的自检 `tests/server-selftest.sh`：mock 测的是脚本逻辑，
+自检修的是"脚本逻辑 + 你这台服务器的真实环境"（网段、已装版本、zip、地址口径）是否匹配。
+第一次用 `batch` 前建议先跑它，详见「批量生成客户端」一节。
 
 测试不碰真实系统：`iptables`/`wg`/`systemctl`/`ip`/`apt-get`/`curl` 全部被替换成
 "记录调用 + 维护状态文件"的 mock，所以普通用户身份、Windows 的 Git Bash 里都能跑。
