@@ -22,7 +22,7 @@ wg-relay menu  交互菜单
 | 文件 | 说明 |
 |---|---|
 | `wg_relay.sh` | 全部功能，1800 行（有效代码 1466、空行 135、注释 199），幂等 |
-| `tests/run.sh` | 可复现测试，69 个用例，不需要 root、不需要真实 iptables |
+| `tests/run.sh` | 可复现测试，70 个用例，不需要 root、不需要真实 iptables |
 | `tests/server-selftest.sh` | 服务器自检：在真实服务器上走一遍 batch 逻辑（临时配置、自动恢复），全过再批量生成真实配置 |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
@@ -306,6 +306,8 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 | 看门狗 sed 插值 | 对 `\`、`&`、`|` 转义后再替换，`WG_IF`/`WG_SUBNET` 含特殊字符不会写坏脚本 |
 | 并发锁 | `add`/`batch`/`rm` 入口加 `flock` 互斥（无 flock 环境自动跳过），避免两人同时改配置互相覆盖 |
 | 客户端保活 | `WG_KEEPALIVE` 可配置（默认 25，设 0 不写该行） |
+| 菜单顺序 | `menu` 的 10 号项原先插在 6 与 7 之间（显示成 1..6,10,7,8,9,0）；现按 1..10 顺序、0 退出收尾，并加 `t_menu_order` 用例防回归 |
+| 看门狗提示 | 启用提示由"L2 握手检测"改为"L2 流量判活 + L3 SSH 观测"，与实际三层一致 |
 
 ## 0.3.2 修了什么
 
@@ -337,7 +339,7 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 **真实 iptables** 并把系统 INPUT 限速规则改成测试端口，也就是**测试污染了生产防火墙**。
 
 修法是 `hide_has()`：让"命令不存在"成为测试自己声明的事实，而不是环境偶然。
-这批用例（0.3.2 时 60 个，0.3.5 起 69 个）在任何机器上跑都不会碰真实系统。
+这批用例（0.3.2 时 60 个，0.3.5 起 70 个）在任何机器上跑都不会碰真实系统。
 
 ### 体检增强
 
@@ -603,7 +605,7 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 69 个用例
+bash tests/run.sh          # 70 个用例
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
 

@@ -51,7 +51,7 @@ wg-relay menu   interactive menu
 | File | Purpose |
 |---|---|
 | `wg_relay.sh` | All functionality, 1800 lines (1466 code, 135 blank, 199 comment), idempotent |
-| `tests/run.sh` | Reproducible tests, 69 cases, no root and no real iptables needed |
+| `tests/run.sh` | Reproducible tests, 70 cases, no root and no real iptables needed |
 | `tests/server-selftest.sh` | Server self-test: exercises the batch logic on a real server with temporary configs, auto-restores; run it before generating real configs |
 | `README.md` | Usage guide (Chinese) |
 | `README.en.md` | This file (English) |
@@ -332,6 +332,8 @@ shared the same mistake.
 | Watchdog sed interpolation | Escapes `\`, `&`, `|` before substitution so special characters in `WG_IF`/`WG_SUBNET` cannot corrupt the generated script |
 | Concurrency | `flock` mutex around `add`/`batch`/`rm` (silently skipped where flock is unavailable) |
 | Client keepalive | `WG_KEEPALIVE` configurable (default 25; set 0 to omit the line) |
+| Menu order | `menu` item 10 was printed between 6 and 7 (showing 1..6,10,7,8,9,0); now 1..10 in order with `0) quit` last, plus a `t_menu_order` test against regression |
+| Watchdog banner | The enable message said "L2 handshake check"; now "L2 traffic liveness + L3 SSH observation", matching the three layers |
 
 ## What 0.3.2 Fixed
 
@@ -365,7 +367,7 @@ script-under-test invoked the **real iptables** and rewrote the host's INPUT rat
 rule to the test port — the test polluted a production firewall.
 
 Fixed with `hide_has()`: "command does not exist" is now a fact the test declares,
-not an accident of the environment. The suite (60 cases in 0.3.2, 69 since 0.3.5) touches nothing on the host.
+not an accident of the environment. The suite (60 cases in 0.3.2, 70 since 0.3.5) touches nothing on the host.
 
 ### Diagnostics
 
@@ -623,7 +625,7 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 69 cases
+bash tests/run.sh          # 70 cases
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
 

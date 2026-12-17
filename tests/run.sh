@@ -504,6 +504,21 @@ t_help_exit_zero(){
     assert_contains "$out" "WG_RATE" "help 要列出环境变量"
 }
 
+t_menu_order(){
+    # 菜单曾把 10) 插在 6) 与 7) 之间，显示成 1..6,10,7,8,9,0。
+    # 断言菜单编号严格按 1,2,...,10,0 出现。
+    local out seq line t num
+    out=$(printf '0\n' | bash -c 'source "$1" >/dev/null 2>&1; cmd_menu' _ "$SCRIPT" 2>&1)
+    seq=""
+    while IFS= read -r line; do
+        t=${line#"${line%%[![:space:]]*}"}
+        num=${t%%[!0-9]*}
+        [ -n "$num" ] || continue
+        seq="$seq$num "
+    done < <(printf '%s\n' "$out")
+    assert_eq "$seq" "1 2 3 4 5 6 7 8 9 10 0 " "菜单编号必须按 1..10 顺序，0 收尾"
+}
+
 t_port_change_cleanup(){
     load
     seed_server_conf
@@ -1303,7 +1318,7 @@ ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_batch_no_reuse_by_default t_batch_orphan_conf_not_reused t_batch_orphan_not_in_holes
      t_watchdog_l2_traffic_alive t_watchdog_l3_observe t_watchdog_l3_whitelist_unban
      t_add_rollback_removes_key t_upgrade_sha256_mismatch t_upgrade_sha256_ok
-     t_watchdog_sed_special t_config_lock t_check_traffic_alive)
+     t_watchdog_sed_special t_config_lock t_check_traffic_alive t_menu_order)
 
 echo "AI-Wireguard 测试套件  (bash $BASH_VERSION)"
 echo "脚本：$SCRIPT"

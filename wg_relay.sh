@@ -673,7 +673,7 @@ EOS
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable wg-watchdog.timer >/dev/null 2>&1 || true
     systemctl start wg-watchdog.timer || warn "看门狗定时器启动失败"
-    ok "看门狗已启用（L1 接口层 + L2 握手检测，每 2 分钟，日志 $WG_WATCHLOG）"
+    ok "看门狗已启用（L1 接口层 + L2 流量判活 + L3 SSH 观测，每 2 分钟，日志 $WG_WATCHLOG）"
 }
 
 ensure_packages(){
@@ -1743,10 +1743,10 @@ cmd_menu(){
         echo " 4) 添加用户"
         echo " 5) 列出用户"
         echo " 6) 删除用户"
-        echo "10) 批量生成配置（打包成 zip）"
         echo " 7) 完整体检（推荐排障第一步）"
         echo " 8) 查看原始状态"
         echo " 9) 检查更新（有更新先诊断再升级）"
+        echo "10) 批量生成配置（打包成 zip）"
         echo " 0) 退出"
         read -r -p "请选择: " n
         case "$n" in
