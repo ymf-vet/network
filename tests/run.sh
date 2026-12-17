@@ -65,6 +65,15 @@ reset_env(){
     export WG_BACKUPS="$T/backups"
     export WG_RULES="$T/rules.v4"
     export WG_L2_STATE="$T/l2.state"
+    export WG_L3_STATE="$T/l3.state"
+    export WG_LOCK_FILE="$T/wg-relay.lock"
+    export WG_L3="1"
+    export WG_SSH_UNIT="sshd"
+    export WG_SSH_PORT="22"
+    unset WG_SSH_WHITELIST 2>/dev/null || true
+    unset WG_KEEPALIVE 2>/dev/null || true
+    unset WG_UPDATE_SHA256 2>/dev/null || true
+    unset WG_LOCK 2>/dev/null || true
     export WG_IF="wg0"
     export WG_SUBNET="10.9.0"
     export WG_MTU="1420"
@@ -1124,6 +1133,152 @@ t_batch_subnet_exhaustion(){
     assert_contains "$out" "放不下" "要说清地址不够"
 }
 
+# ---------------------------------------------------------------- 0.3.5 新增
+t_watchdog_l2_traffic_alive(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    (install_watchdog) >/dev/null 2>&1
+    local cpub now
+    cpub=$(printf 'PRIVclient' | wg pubkey)
+    now=$(date +%s)
+    # 握手陈旧但流量在涨：典型"活跃但未到 rekey"的 peer，绝不能清 endpoint
+    printf '%s\t%s\n' "$cpub" "$((now - 40000))" > "$HS_FILE"
+    printf '%s\t1000\t2000\n' "$cpub" > "$TR_FILE"
+    bash "$WG_BIN_DIR/wg-watchdog.sh" >/dev/null 2>&1
+    printf '%s\t5000\t9000\n' "$cpub" > "$TR_FILE"
+    bash "$WG_BIN_DIR/wg-watchdog.sh" >/dev/null 2>&1
+    assert_eq "$(grep -c 'wg set wg0 peer' "$MOCK_LOG" 2>/dev/null || true)" "0" "流量在涨时，握手再旧也不能清 endpoint"
+    assert_not_contains "$(cat "$WG_WATCHLOG" 2>/dev/null)" "L2 stalled peer" "不应误报停滞"
+}
+
+t_watchdog_l3_observe(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    (install_watchdog) >/dev/null 2>&1
+    ss(){ echo "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*"; }
+    sshd(){
+        [ "${1:-}" = "-t" ] && return 0
+        [ "${1:-}" = "-T" ] && { echo "passwordauthentication no"; echo "permitrootlogin without-password"; }
+        return 0
+    }
+    fail2ban-client(){ return 0; }
+    export -f ss sshd fail2ban-client
+    printf 'wg-quick@wg0 active\nwg-watchdog.timer active\nsshd active\nfail2ban active\n' > "$SVC_STATE"
+    printf '%s\t%s\n' "$(printf 'PRIVclient' | wg pubkey)" "$(date +%s)" > "$HS_FILE"
+    bash "$WG_BIN_DIR/wg-watchdog.sh" >/dev/null 2>&1
+    local logf
+    logf=$(cat "$WG_WATCHLOG" 2>/dev/null)
+    assert_contains "$logf" "L3 status sshd=active listen=1 cfg=1 param_bad=0" "L3 应记录 SSH 控制面状态"
+    bash "$WG_BIN_DIR/wg-watchdog.sh" >/dev/null 2>&1
+    assert_eq "$(grep -c 'L3 status' "$WG_WATCHLOG" 2>/dev/null || true)" "1" "L3 状态不变不应重复刷日志"
+}
+
+t_watchdog_l3_whitelist_unban(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    (install_watchdog) >/dev/null 2>&1
+    ss(){ echo "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*"; }
+    sshd(){ return 0; }
+    fail2ban-client(){
+        printf 'fail2ban-client %s\n' "$*" >> "$MOCK_LOG"
+        case "$*" in
+            *"get sshd ignoreip"*) echo "127.0.0.1/8"; echo "203.0.113.9" ;;
+            *"get sshd banned"*) echo "203.0.113.9"; echo "198.51.100.7" ;;
+        esac
+    }
+    export -f ss sshd fail2ban-client
+    printf 'wg-quick@wg0 active\nwg-watchdog.timer active\nsshd active\nfail2ban active\n' > "$SVC_STATE"
+    printf '%s\t%s\n' "$(printf 'PRIVclient' | wg pubkey)" "$(date +%s)" > "$HS_FILE"
+    bash "$WG_BIN_DIR/wg-watchdog.sh" >/dev/null 2>&1
+    local log
+    log=$(cat "$MOCK_LOG" 2>/dev/null)
+    assert_contains "$log" "fail2ban-client set sshd unbanip 203.0.113.9" "白名单里的被误封 IP 要解封"
+    assert_not_contains "$log" "unbanip 198.51.100.7" "非白名单 IP 不能动"
+}
+
+t_add_rollback_removes_key(){
+    load
+    seed_server_conf
+    # 预置一个与已有 peer 相同的私钥，让 add 撞公钥
+    printf 'PRIVclient' > "${WG_CONF_DIR}/dup.key"
+    local out rc
+    out=$( (cmd_add dup) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "撞公钥应失败"
+    assert_no_file "${WG_CONF_DIR}/dup.key" "回滚必须连 .key 一起删"
+    assert_no_file "${WG_CONF_DIR}/dup.conf" "回滚要删 .conf"
+}
+
+t_upgrade_sha256_mismatch(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    FAKE_REMOTE=$(fake_remote 9.9 0); export FAKE_REMOTE
+    WG_UPDATE_SHA256="0000000000000000000000000000000000000000000000000000000000000000"; export WG_UPDATE_SHA256
+    local out rc
+    out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "sha256 不匹配必须拒绝升级"
+    assert_contains "$out" "sha256 不匹配" "要说清是校验失败"
+    assert_no_file "$WG_BIN_DIR/wg-relay" "拒绝时不能安装"
+}
+
+t_upgrade_sha256_ok(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    cp "$SCRIPT" "$WG_BIN_DIR/wg-relay"
+    FAKE_REMOTE=$(fake_remote 9.9 0); export FAKE_REMOTE
+    WG_UPDATE_SHA256=$(sha256sum "$FAKE_REMOTE" | awk '{print $1}'); export WG_UPDATE_SHA256
+    local out rc
+    out=$( (cmd_upgrade yes) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "sha256 匹配应升级成功"
+    assert_contains "$out" "sha256 校验通过" "要报告校验通过"
+}
+
+t_watchdog_sed_special(){
+    load
+    seed_server_conf
+    WG_IF='wg|0'; export WG_IF
+    WG_SUBNET='10.77&0'; export WG_SUBNET
+    (install_watchdog) >/dev/null 2>&1
+    local w
+    w=$(cat "$WG_BIN_DIR/wg-watchdog.sh" 2>/dev/null)
+    assert_contains "$w" 'IF=wg|0' "含 | 的接口名不能被 sed 写坏"
+    assert_contains "$w" 'SUBNET=10.77&0' "含 & 的子网值不能被 sed 展开成匹配串"
+    assert_not_contains "$w" '__WG_' "不能留下未替换的占位符"
+}
+
+t_config_lock(){
+    load
+    seed_server_conf
+    flock(){ printf 'flock %s\n' "$*" >> "$MOCK_LOG"; return 1; }
+    export -f flock
+    local out rc
+    out=$( (cmd_add lockuser) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "拿不到锁时应拒绝修改"
+    assert_contains "$out" "正在修改配置" "要说明是并发冲突"
+    assert_no_file "${WG_CONF_DIR}/lockuser.conf" "拿不到锁不能写配置"
+}
+
+t_check_traffic_alive(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    local cpub now
+    cpub=$(printf 'PRIVclient' | wg pubkey)
+    now=$(date +%s)
+    printf '%s\t%s\n' "$cpub" "$((now - 40000))" > "$HS_FILE"
+    # 上一轮基线 1000/2000，当前 5000/9000：流量在涨，应判活跃
+    printf '%s\t1000\t2000\t0\t0\n' "$cpub" > "$WG_L2_STATE"
+    printf '%s\t5000\t9000\n' "$cpub" > "$TR_FILE"
+    local out
+    out=$( (cmd_check) 2>&1 )
+    assert_contains "$out" "1 活跃" "握手陈旧但流量在涨，check 也应判活跃"
+    assert_contains "$out" "流量在涨" "要说明判活依据"
+}
+
 # ---------------------------------------------------------------- 运行
 ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_p1_1_systemd_takeover t_p1_2_rate_default t_p1_2_rate_configurable t_p1_3_persist
@@ -1145,7 +1300,10 @@ ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_batch_single_syncconf t_batch_rejects_conflict t_batch_rejects_overflow
      t_batch_subnet_exhaustion t_batch_rollback_on_pack_failure t_batch_zip_only_confs
      t_batch_conflict_before_addr t_batch_holes_reported t_batch_reuse_fills_hole
-     t_batch_no_reuse_by_default t_batch_orphan_conf_not_reused t_batch_orphan_not_in_holes)
+     t_batch_no_reuse_by_default t_batch_orphan_conf_not_reused t_batch_orphan_not_in_holes
+     t_watchdog_l2_traffic_alive t_watchdog_l3_observe t_watchdog_l3_whitelist_unban
+     t_add_rollback_removes_key t_upgrade_sha256_mismatch t_upgrade_sha256_ok
+     t_watchdog_sed_special t_config_lock t_check_traffic_alive)
 
 echo "AI-Wireguard 测试套件  (bash $BASH_VERSION)"
 echo "脚本：$SCRIPT"

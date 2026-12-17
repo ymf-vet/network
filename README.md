@@ -1,6 +1,6 @@
 # AI-Wireguard · WireGuard 中继标准包
 
-**版本 0.3.2** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
+**版本 0.3.5** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
 
 > **关于归属**：本项目是 ymf-vet 的**基础设施工具**（网络底座），不是喻马分知识系统的一部分。
 > 它本身完全通用，任何人都能用。关系见文末「为什么在 ymf-vet 名下」。
@@ -21,8 +21,8 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，1450 余行，幂等 |
-| `tests/run.sh` | 可复现测试，60 个用例，不需要 root、不需要真实 iptables |
+| `wg_relay.sh` | 全部功能，约 1800 行，幂等（行数以 `wc -l wg_relay.sh` 为准） |
+| `tests/run.sh` | 可复现测试，69 个用例，不需要 root、不需要真实 iptables |
 | `tests/server-selftest.sh` | 服务器自检：在真实服务器上走一遍 batch 逻辑（临时配置、自动恢复），全过再批量生成真实配置 |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
@@ -31,9 +31,12 @@ wg-relay menu  交互菜单
 
 ## 现状与演进
 
-**当前版本 0.3.2** —— 在 0.3 基础上消化了两份实测报告（Debian 11 测试报告、RHEL 8 部署报告）。
-功能完整，单机生产可用。开源软件不追求"完美才发布"——先把能用的东西放出来，
-已知限制如实列在下面，后续按使用反馈演进。
+**当前版本 0.3.5** —— 在 0.3.2 基础上消化了一份静态审阅（`开源项目问题`）和一份实机报告
+（`wg-relay 修复 bug 与升级实测`）：把"握手陈旧≠掉线"的看门狗判活缺陷修进代码，加入 L3 SSH 控制面观测，
+并补上供应链校验、并发锁与文档/小 bug 修复。
+
+**0.3.5 修了什么**：一句话概括是"**握手旧不等于掉线；报告里的现场修复要回流到代码**"。
+明细见下方「0.3.5 修了什么」。
 
 **0.3.2 修了什么**：一句话概括是"把两份报告都落进代码，而不是留在服务器上"。
 明细见下方「0.3.2 修了什么」。
@@ -139,7 +142,7 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | `wg-relay qr NAME` | 显示指定用户二维码 |
 | `wg-relay status` | 原始输出（wg show + iptables + 持久化状态） |
 | `wg-relay help` | 用法与环境变量一览 |
-| `wg-relay version` | 显示版本号**和构建标识**（`0.3.2 (build 2026-12-13)`） |
+| `wg-relay version` | 显示版本号**和构建标识**（`0.3.5 (build 2026-12-17)`） |
 | `wg-relay watchdog` | 重装/重启看门狗 |
 | `wg-relay menu` | 交互菜单 |
 
@@ -164,7 +167,14 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | `WG_RP_FILTER` | `2` | 反向路径校验：2=松散（VPN 中继正解），1=严格会丢回程包 |
 | `WG_BOOT_UNIT` | `1` | 是否生成 `wg-relay-boot.service`（开机跑 repair）。RHEL 系必需，Debian 上也无害 |
 | `WG_BATCH_OUT` | 当前目录 | `batch` 产出的 zip 放哪。当前目录不可写时自动退到 `/root` |
-| `WG_UPDATE_URL` | GitHub 仓库 raw 地址 | 自升级检查地址。私有部署可指向自己的镜像 |
+| `WG_UPDATE_URL` | GitHub 仓库 raw 地址 | 自升级检查地址。私有部署可指向自己的镜像；**建议固定到某个 commit 的 raw 地址** |
+| `WG_UPDATE_SHA256` | 空 | 设置后升级前强制校验下载脚本 sha256，不匹配拒绝；与固定 commit 搭配可显著降低供应链风险 |
+| `WG_L3` | `1` | 看门狗 L3 SSH 控制面只读观测；设 `0` 关闭 |
+| `WG_SSH_UNIT` | `sshd` | sshd 的 systemd 单元名（Debian 系可能是 `ssh`） |
+| `WG_SSH_PORT` | `22` | SSH 端口，L3 用它判断监听与统计连接 |
+| `WG_SSH_WHITELIST` | 空 | 额外白名单（空格分隔 IP），被 fail2ban 误封时自动解封 |
+| `WG_KEEPALIVE` | `25` | 客户端 `PersistentKeepalive` 秒数；设 `0` 不写该字段 |
+| `WG_LOCK` | `1` | `add`/`batch`/`rm` 的 `flock` 并发锁；没有 flock 的环境自动跳过 |
 
 ## 自升级
 
@@ -198,6 +208,20 @@ wg-relay upgrade --yes      # 非交互，给定时任务用；诊断不过照�
 **装的是哪个版本，随时可查**：`wg-relay version` 打印 `0.3 (build 2026-12-12)`，
 `check` 的首行也带构建标识。同一个版本号改过多次时，靠这一行区分你手上和服务器上是不是同一份。
 
+**供应链加固（0.3.5）**：默认仍从 `main` 拉取（保持旧用法），但 `main` 会变、且脚本以 root 执行。
+生产机器建议二选一或同时使用：
+
+```bash
+# 方式一：固定到某个 commit 的 raw 地址（<SHA> 换成实际提交号）
+export WG_UPDATE_URL="https://raw.githubusercontent.com/ymf-vet/network/<SHA>/wg_relay.sh"
+
+# 方式二：设置摘要，升级前强制校验（不匹配直接拒绝，未动任何文件）
+export WG_UPDATE_SHA256="<sha256sum wg_relay.sh 的结果>"
+```
+
+只从 `main` 拉取又没设 `WG_UPDATE_SHA256` 时，`upgrade` 会打印一条风险提示（不阻断）。
+永远不要给 `upgrade --yes` 配自动定时任务。
+
 **默认不装定时器。** 定时把网络上的代码以 root 身份装进机器，是这个项目里最接近
 "让用户某天突然连不上"的动作。想自动跑的话自己加，配方如下（周检，只提醒不升级）：
 
@@ -230,16 +254,58 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 - 规则会写进 `/etc/iptables/rules.v4`，并在有 `netfilter-persistent` 时 `save`
 - 没有的话 `repair` 会尝试装 `iptables-persistent`；装不上则明确警告"重启后会丢"
 
-**看门狗（两层，每 2 分钟）**
+**看门狗（三层，每 2 分钟）**
 - **L1 接口层**：wg0 不在、地址丢失、`FORWARD` 策略被改回 ACCEPT、限速规则被清 → 重启接口并重配
-- **L2 会话层**：peer 握手停滞超过 `WG_STALL_SEC` → 清空 endpoint 强制重协商
-  - 这是治"家宽换 IP 后隧道假死"的关键。原版看门狗只查接口，握手停了它完全不知道
-  - 从未握手的 peer 不会被误伤（`epoch=0` 跳过）
+- **L2 会话层（0.3.5 改流量判活）**：`wg show transfer` 的 rx/tx 计数在涨 = 活跃，哪怕握手时间很旧；
+  只有"计数不动 **且** 握手超过 `WG_STALL_SEC`"才清空 endpoint 强制重协商
+  - 旧逻辑只看 `latest-handshakes`（那是密钥轮换时间，不是有没有在传数据），
+    会把活跃但未到 rekey 周期的 peer 误判为 stalled 并清 endpoint
+  - 这是治"家宽换 IP 后隧道假死"的关键。从未握手的 peer 不会被误伤（`epoch=0` 跳过）
   - **带退避**：同一个 peer 清过之后按 5/10/15…分钟（上限 60 分钟）递增等待，
     不会每 2 分钟对一台已离线的设备重复动作、把日志刷满
+- **L3 SSH 控制面（0.3.5 新增，默认开）**：只读观测 sshd 状态、`:22` 监听、`sshd -t`/`sshd -T`、
+  fail2ban 状态与白名单误封、conntrack 计数；状态变化才写日志（去重），
+  **唯一自动动作**是 fail2ban 误封白名单 IP 时解封。不改 sshd 配置、不改认证方式、不重启 sshd。
+  不需要时 `WG_L3=0` 关闭
 - 日志 `/var/log/wg-watchdog.log`，自带 `logrotate`（每周、留 4 份）
 
 **自愈不动的东西**：密钥、端口、客户端配置。反复跑 `repair` 不会让你手机上的配置失效。
+
+## 0.3.5 修了什么
+
+来源是 12-15 的两份材料：一份静态审阅（`开源项目问题`）和一份 Rocky Linux 8.4 实机报告
+（`wg-relay 修复 bug 与升级实测`）。0.3.5 的原则不变：**报告只有回到代码里才算修掉**。
+
+### 核心缺陷：L2 把"握手旧"当成了"掉线"
+
+`latest-handshakes` 记录的是密钥轮换（rekey）时间，不是"有没有在传数据"。一个活跃 peer
+若未到 rekey 周期，握手可能几小时不更新——旧逻辑据此清 endpoint，属于误伤；
+`check` 也只看握手时间，跟着一起误判。
+
+- **L2 判活改为流量为准**：读 `wg show transfer` 的 rx/tx 计数，两个都不涨 **且** 握手陈旧才判停滞；
+  计数在涨时即使握手 11 小时前更新也按活跃处理
+- **状态文件升级为 `pk rx tx attempt last`**，读 state 时取最后一条匹配，避免重复行拿到旧值
+- **`check` 与看门狗共用同一判据**：握手陈旧但流量在涨的 peer 在体检里显示"流量在涨，判为活跃"
+- 保留原有退避（5/10/15…上限 60 分钟）与"从未握手不误伤"
+
+### L3 SSH 控制面（默认开，可 `WG_L3=0` 关）
+
+- 只读观测：`sshd` 状态、SSH 端口监听、`sshd -t` 配置校验、`sshd -T` 安全参数（密码登录/root 登录）、
+  fail2ban 状态与封禁数、`conntrack` 计数
+- 状态不变不刷日志（状态文件 `/run/wg-watchdog.l3`）
+- **唯一自动动作**：fail2ban 把白名单 IP 误封时解封（白名单来自 fail2ban `ignoreip` + `WG_SSH_WHITELIST`）
+- 边界：不改 sshd 配置、不改认证方式、不重启 sshd、不自动加装安全软件
+
+### 附带修复
+
+| 项 | 现在 |
+|---|---|
+| 文档漂移 | README 行数改为不写死具体值；ROADMAP 行数口径改为"有效代码行 1300 为软上限"；脚本头 build 与 `WG_BUILD` 统一 |
+| 供应链 | 新增 `WG_UPDATE_SHA256`：设置后升级前强制校验下载脚本摘要，不匹配拒绝；从 main 拉取且未设摘要时给出提示，建议固定 commit |
+| `add` 回滚残留 | 撞公钥回滚时连 `.key` 一起删除，不再留下孤儿私钥 |
+| 看门狗 sed 插值 | 对 `\`、`&`、`|` 转义后再替换，`WG_IF`/`WG_SUBNET` 含特殊字符不会写坏脚本 |
+| 并发锁 | `add`/`batch`/`rm` 入口加 `flock` 互斥（无 flock 环境自动跳过），避免两人同时改配置互相覆盖 |
+| 客户端保活 | `WG_KEEPALIVE` 可配置（默认 25，设 0 不写该行） |
 
 ## 0.3.2 修了什么
 
@@ -271,7 +337,7 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 **真实 iptables** 并把系统 INPUT 限速规则改成测试端口，也就是**测试污染了生产防火墙**。
 
 修法是 `hide_has()`：让"命令不存在"成为测试自己声明的事实，而不是环境偶然。
-现在 60 个用例在任何机器上跑都不会碰真实系统。
+这批用例（0.3.2 时 60 个，0.3.5 起 69 个）在任何机器上跑都不会碰真实系统。
 
 ### 体检增强
 
@@ -537,7 +603,7 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 60 个用例
+bash tests/run.sh          # 69 个用例
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
 

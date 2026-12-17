@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
 # AI-Wireguard — WireGuard 中继标准包，单文件自足，幂等
-# 版本：0.3.2  build 2026-12-13（开源，MIT 许可；详见 LICENSE）
+# 版本：0.3.5  build 2026-12-17（开源，MIT 许可；详见 LICENSE）
 # 子命令：repair 修复 / install 重装 / upgrade 自升级 / add·batch·rm·qr·list 用户管理
 #         check [--json] 体检 / status 原始状态 / watchdog 看门狗 / help 帮助 / menu 菜单
-# 看门狗两层：L1 接口与防火墙自愈；L2 peer 握手停滞检测（清 endpoint 触发重协商）
+# 看门狗三层：L1 接口与防火墙自愈；L2 peer 流量判活（握手陈旧≠掉线）；L3 SSH 控制面只读观测
 # 用法：wg_relay.sh [repair|install|upgrade [--check|--yes]|add NAME|batch [N] [起]|rm NAME|qr NAME|list|check [--json]|status|watchdog|help|menu]
 # 环境变量：WG_SERVER_IP 公网 IP / WG_STALL_SEC 停滞阈值(180) / WG_RATE 限速包速率(1000)
 #           WG_DNS 客户端 DNS / WG_MTU 隧道 MTU(1420) / WG_SUBNET / WG_IF / WG_CONF_DIR
 #           WG_RP_FILTER 反向路径校验模式(2) / WG_BOOT_UNIT 开机恢复单元(1) / WG_UPDATE_URL
+#           WG_UPDATE_SHA256 升级前校验远端脚本摘要 / WG_L3 SSH 控制面观测(1) / WG_SSH_UNIT / WG_SSH_PORT
+#           WG_SSH_WHITELIST 额外白名单 / WG_KEEPALIVE 客户端保活秒数(25) / WG_LOCK 配置并发锁(1)
 
 set -uo pipefail
 umask 077
 
-WG_VERSION="0.3.2"
+WG_VERSION="0.3.5"
 # 构建标识：同一个版本号可能改过多次，光看版本号分不清装的是哪个。
 # 用日期，天然单调，可以直接比较大小；`wg-relay version` 会打印出来。
-WG_BUILD="2026-12-14"
+WG_BUILD="2026-12-17"
 
 WG_CONF_DIR="${WG_CONF_DIR:-/etc/wireguard}"
 WG_IF="${WG_IF:-wg0}"
@@ -42,10 +44,27 @@ WG_RULES="${WG_RULES:-/etc/iptables/rules.v4}"
 WG_WATCHDOG="${WG_BIN_DIR}/wg-watchdog.sh"
 WG_WATCHLOG="${WG_LOG_DIR}/wg-watchdog.log"
 WG_L2_STATE="${WG_L2_STATE:-/run/wg-watchdog.l2}"
+WG_L3_STATE="${WG_L3_STATE:-/run/wg-watchdog.l3}"
+# 配置并发锁：add/batch/rm 都会改同一份 wg0.conf，两人同时跑可能互相覆盖。
+# 有 flock 就加，没有就跳过（不是所有环境都带 util-linux）。
+WG_LOCK="${WG_LOCK:-1}"
+WG_LOCK_FILE="${WG_LOCK_FILE:-/run/wg-relay.lock}"
+# 看门狗 L3：SSH 控制面只读观测。默认开；不需要就在环境变量里 WG_L3=0 关掉。
+# L3 不碰认证方式、不改 sshd 配置——只记录状态，唯一自动动作是 fail2ban 误封白名单时解封。
+WG_L3="${WG_L3:-1}"
+WG_SSH_UNIT="${WG_SSH_UNIT:-sshd}"
+WG_SSH_PORT="${WG_SSH_PORT:-22}"
+WG_SSH_WHITELIST="${WG_SSH_WHITELIST:-}"
+# 客户端保活：默认 25（保持既有行为，实测能穿 NAT 并让握手保持新鲜）；设 0 则不写该行。
+# L2 改流量判活后它不再是"必需项"，但保留默认值对现有客户端最安全。
+WG_KEEPALIVE="${WG_KEEPALIVE:-25}"
 # 开机恢复单元：Debian 系靠 iptables-persistent 落盘，RHEL 系没有这个包（也不该有），
 # 只能靠一个 oneshot 单元开机跑 repair。默认开，Debian 上等于多一层保险。
 WG_BOOT_UNIT="${WG_BOOT_UNIT:-1}"
 WG_UPDATE_URL="${WG_UPDATE_URL:-https://raw.githubusercontent.com/ymf-vet/network/main/wg_relay.sh}"
+# 供应链：默认指向 main（保持原有行为），但强烈建议升级时固定到 commit 并配 WG_UPDATE_SHA256。
+# 设置了 WG_UPDATE_SHA256 才启用校验，避免破坏既有 upgrade 流程。
+WG_UPDATE_SHA256="${WG_UPDATE_SHA256:-}"
 
 info(){ echo "[INFO] $*"; }
 ok(){   echo "[ OK ] $*"; }
@@ -55,9 +74,41 @@ die(){  echo "[FAIL] $*" >&2; exit 1; }
 # 数值型环境变量兜底，避免 $(( )) 被非数字炸掉
 case "$WG_RATE" in ''|*[!0-9]*) WG_RATE=1000 ;; esac
 case "$WG_STALL_SEC" in ''|*[!0-9]*) WG_STALL_SEC=180 ;; esac
+case "$WG_SSH_PORT" in ''|*[!0-9]*) WG_SSH_PORT=22 ;; esac
+case "$WG_KEEPALIVE" in ''|*[!0-9]*) WG_KEEPALIVE=25 ;; esac
 
 has(){ command -v "$1" >/dev/null 2>&1; }
 need_root(){ [ "$(id -u)" -eq 0 ] || die "请用 root 运行"; }
+# 客户端配置里的保活行：WG_KEEPALIVE=0 时输出空行（不写该字段）
+keepalive_line(){ [ "$WG_KEEPALIVE" -gt 0 ] && printf 'PersistentKeepalive = %s' "$WG_KEEPALIVE"; }
+
+# 配置并发锁：add/batch/rm 都会改 wg0.conf，避免两人同时写互相覆盖。
+# 没有 flock 的环境（如 Git Bash）静默跳过，不阻断正常使用。
+_LOCK_HELD=0
+lock_config(){
+    [ "$WG_LOCK" = "1" ] || return 0
+    [ "$_LOCK_HELD" = "1" ] && return 0
+    has flock || return 0
+    local lf="$WG_LOCK_FILE"
+    if [ ! -d "$(dirname "$lf")" ] || [ ! -w "$(dirname "$lf")" ]; then
+        lf="${WG_CONF_DIR}/.wg-relay.lock"
+    fi
+    # 花括号让 2>/dev/null 只作用于 open 本身；直接 `exec 9>... 2>/dev/null`
+    # 会把整个 shell 的 stderr 永久重定向掉
+    { exec 9>"$lf"; } 2>/dev/null || return 0
+    if ! flock -n 9; then
+        # 注意不能写 `exec 9>&- 2>/dev/null`：那会把整个 shell 的 stderr 永久改掉
+        exec 9>&-
+        die "另一个 wg-relay 正在修改配置，请稍后再试"
+    fi
+    _LOCK_HELD=1
+}
+unlock_config(){
+    [ "$_LOCK_HELD" = "1" ] || return 0
+    flock -u 9 2>/dev/null || true
+    exec 9>&-
+    _LOCK_HELD=0
+}
 
 # 查 iptables -S 输出里是否含某段文本。
 # 注意：不能写成 `iptables -S X | grep -q ...` —— pipefail 下 grep -q 提前退出会让上游吃到 SIGPIPE，
@@ -250,7 +301,7 @@ MTU = $WG_MTU
 PublicKey = $s2
 Endpoint = ${srv}:${port}
 AllowedIPs = 0.0.0.0/0, ::/0
-PersistentKeepalive = 25
+$(keepalive_line)
 EOF
     chmod 600 "${WG_CONF_DIR}/${name}.conf" "$keyfile"
     echo "$pub"
@@ -399,9 +450,10 @@ sync_conf(){
 install_watchdog(){
     cat > "$WG_WATCHDOG" <<'EOS'
 #!/usr/bin/env bash
-# WireGuard 中继自愈 —— 两层检查
+# WireGuard 中继自愈 —— 三层检查
 #   L1 接口层：wg0 是否存在、地址、iptables 规则（坏了就重启接口）
-#   L2 会话层：peer 握手是否停滞（停了就清 endpoint 强制重协商）
+#   L2 会话层：peer 是否真停了——流量计数静止 + 握手陈旧才清 endpoint
+#   L3 SSH 层：sshd / 端口 / 配置 / fail2ban 只读观测，白名单误封才解封
 set -uo pipefail
 IF=__WG_IF__
 SUBNET=__WG_SUBNET__
@@ -410,8 +462,15 @@ STALL=__WG_STALL__
 RATE=__WG_RATE__
 CONF=__WG_CONF__
 L2STATE=__WG_L2_STATE__
+L3STATE=__WG_L3_STATE__
+L3=__WG_L3__
+SSH_UNIT=__WG_SSH_UNIT__
+SSH_PORT=__WG_SSH_PORT__
+SSH_WHITELIST='__WG_SSH_WHITELIST__'
 ETH=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
 [ -n "$ETH" ] || ETH=eth0
+
+has(){ command -v "$1" >/dev/null 2>&1; }
 
 log(){ printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
 
@@ -450,8 +509,11 @@ if [ "$fix" -eq 1 ]; then
     log "L1 repaired, state=$(systemctl is-active "wg-quick@${IF}")"
 fi
 
-# ---------- L2 会话层：peer 握手停滞 ----------
-# wg show latest-handshakes 输出: <pubkey>\t<epoch>   0 表示从未握手
+# ---------- L2 会话层：流量判活（握手陈旧≠掉线）----------
+# 关键纠正：latest-handshakes 反映密钥轮换（rekey），不是"有没有在传数据"。
+# 一个活跃 peer 若未到 rekey 周期，握手可能几小时不更新——旧逻辑据此清 endpoint，
+# 属于误伤。现在以 wg show transfer 的 rx/tx 计数器为准，只有"两个计数都不涨
+# 且握手陈旧"才认定为停滞。拿不到 transfer 时退回握手判活（宁可保守）。
 now=$(date +%s)
 ip link show "$IF" >/dev/null 2>&1 || exit 0
 
@@ -459,41 +521,116 @@ ip link show "$IF" >/dev/null 2>&1 || exit 0
 # 避免一个长期离线的客户端让日志每 2 分钟长一条、并反复做无意义操作。
 backoff(){ local s=$((300 * $1)); [ "$s" -gt 3600 ] && s=3600; echo "$s"; }
 
+# peer -> "rx tx" 计数快照。用关联数组避免重复行让 awk 取到旧值。
+declare -A XFER=()
+while read -r pk rx tx rest; do
+    [ -n "${pk:-}" ] || continue
+    case "$rx" in ''|*[!0-9]*) continue ;; esac
+    case "$tx" in ''|*[!0-9]*) continue ;; esac
+    XFER["$pk"]="$rx $tx"
+done < <(wg show "$IF" transfer 2>/dev/null)
+
+# 上一轮状态：<pk> <rx> <tx> <attempt> <last>
+declare -A PREV=()
+while read -r pk rx tx att last rest; do
+    [ -n "${pk:-}" ] || continue
+    case "$att" in ''|*[!0-9]*) att=0 ;; esac
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    PREV["$pk"]="${rx:-0} ${tx:-0} $att $last"
+done < <(cat "$L2STATE" 2>/dev/null)
+
 stalled=0; total=0; acted=0
 state_new=$(mktemp) || exit 0
 while IFS=$'\t' read -r pk hs; do
     [ -n "${pk:-}" ] || continue
     total=$((total + 1))
+    read -r crx ctx <<<"${XFER[$pk]:-0 0}"
+    prev="${PREV[$pk]:-0 0 0 0}"
+    read -r prx ptx att last <<<"$prev"
     [ "${hs:-0}" -gt 0 ] || continue
     age=$(( now - hs ))
-    if [ "$age" -le "$STALL" ]; then
-        printf '%s 0 0\n' "$pk" >> "$state_new"   # 已恢复，退避计数归零
+
+    # 有流量增长就是活的：握手再陈旧也不动它，只把计数器写回、退避归零
+    if { [ "${crx:-0}" -gt "${prx:-0}" ] || [ "${ctx:-0}" -gt "${ptx:-0}" ]; }; then
+        printf '%s %s %s 0 0\n' "$pk" "$crx" "$ctx" >> "$state_new"
         continue
     fi
+    # 握手新鲜也是活的（计数可能刚好没跨采样点）
+    if [ "$age" -le "$STALL" ]; then
+        printf '%s %s %s 0 0\n' "$pk" "$crx" "$ctx" >> "$state_new"
+        continue
+    fi
+
     stalled=$((stalled + 1))
-    att=0; last=0
-    prev=$(awk -v k="$pk" '$1==k{print $2" "$3; exit}' "$L2STATE" 2>/dev/null)
-    [ -n "$prev" ] && { att=${prev%% *}; last=${prev##* }; }
-    case "$att" in ''|*[!0-9]*) att=0 ;; esac
-    case "$last" in ''|*[!0-9]*) last=0 ;; esac
     if [ "$last" -gt 0 ] && [ $(( now - last )) -lt "$(backoff $((att + 1)))" ]; then
-        printf '%s %s %s\n' "$pk" "$att" "$last" >> "$state_new"
+        printf '%s %s %s %s %s\n' "$pk" "$crx" "$ctx" "$att" "$last" >> "$state_new"
         continue
     fi
     ep=$(wg show "$IF" endpoints 2>/dev/null | awk -v k="$pk" '$1==k{print $2}')
-    log "L2 stalled peer ${pk:0:12}… age=${age}s endpoint=${ep:-none} attempt=$((att + 1)) -> clearing endpoint"
+    log "L2 stalled peer ${pk:0:12}… age=${age}s rx=${crx} tx=${ctx} (unchanged) endpoint=${ep:-none} attempt=$((att + 1)) -> clearing endpoint"
     # 清空 endpoint，让内核下一次发包时重新学习源地址（家宽换 IP 后自愈）
     wg set "$IF" peer "$pk" endpoint 0.0.0.0:0 2>/dev/null || true
-    printf '%s %s %s\n' "$pk" "$((att + 1))" "$now" >> "$state_new"
+    printf '%s %s %s %s %s\n' "$pk" "$crx" "$ctx" "$((att + 1))" "$now" >> "$state_new"
     acted=$((acted + 1))
 done < <(wg show "$IF" latest-handshakes 2>/dev/null)
 
 [ -f "$state_new" ] && mv "$state_new" "$L2STATE" 2>/dev/null
 [ "$acted" -gt 0 ] && log "L2 action: cleared $acted/$stalled stalled peer endpoint(s), handshake will retry"
+
+# ---------- L3 SSH 控制面：只读观测，白名单误封才解封 ----------
+# 边界：不改 sshd 配置、不改认证方式、不重启 sshd。唯一自动动作是 fail2ban 把
+# 白名单 IP 误封时解封——这是修复误伤，不是"提升安全性"。
+if [ "$L3" = "1" ]; then
+    l3_sshd="none"; l3_listen=0; l3_cfg=0; l3_param_bad=0
+    l3_f2b="none"; l3_banned=0; l3_wlban=0; l3_conn22=0
+
+    if has systemctl; then
+        systemctl is-active --quiet "$SSH_UNIT" 2>/dev/null && l3_sshd=active || l3_sshd=inactive
+        systemctl is-active --quiet fail2ban 2>/dev/null && l3_f2b=active || l3_f2b=inactive
+    fi
+    if has ss; then
+        l3_listen=$(ss -Hlnt 2>/dev/null | awk -v p=":$SSH_PORT" '$4 ~ p"$" {f=1} END{print f?1:0}')
+        case "$l3_listen" in ''|*[!0-9]*) l3_listen=0 ;; esac
+    fi
+    if has sshd; then
+        sshd -t >/dev/null 2>&1 && l3_cfg=1
+        # 只观测、不修改：密码登录开着就记一笔，交给人决定
+        sshd -T 2>/dev/null | grep -Ei '^passwordauthentication yes|^permitrootlogin yes' >/dev/null && l3_param_bad=1
+    fi
+    if has fail2ban-client && [ "$l3_f2b" = "active" ]; then
+        # ignoreip 是白名单真相来源；额外白名单从环境变量补进来
+        ignored=$(fail2ban-client get "$SSH_UNIT" ignoreip 2>/dev/null | tr '\n' ' ')
+        banned_ips=$(fail2ban-client get "$SSH_UNIT" banned 2>/dev/null | tr '\n' ' ')
+        for ip in $banned_ips; do
+            l3_banned=$((l3_banned + 1))
+            case "$ignored $SSH_WHITELIST" in
+                *" $ip "*) fail2ban-client set "$SSH_UNIT" unbanip "$ip" >/dev/null 2>&1 && l3_wlban=$((l3_wlban + 1)) ;;
+            esac
+        done
+    fi
+    if has conntrack; then
+        l3_conn22=$(conntrack -L -p tcp --dport "$SSH_PORT" 2>/dev/null | wc -l)
+    fi
+
+    l3_sig="sshd=$l3_sshd listen=$l3_listen cfg=$l3_cfg param_bad=$l3_param_bad f2b=$l3_f2b banned=$l3_banned wlban=$l3_wlban conntrack22=$l3_conn22"
+    l3_prev=$(cat "$L3STATE" 2>/dev/null || true)
+    if [ "$l3_sig" != "$l3_prev" ]; then
+        log "L3 status $l3_sig"
+        printf '%s\n' "$l3_sig" > "$L3STATE" 2>/dev/null || true
+    fi
+fi
 exit 0
 EOS
     # 把接口名/子网/阈值插值进去（heredoc 用引号防提前展开，这里做替换）
-    sed -i "s|__WG_IF__|${WG_IF}|g; s|__WG_SUBNET__|${WG_SUBNET}|g; s|__WG_LOG__|${WG_WATCHLOG}|g; s|__WG_STALL__|${WG_STALL_SEC}|g; s|__WG_L2_STATE__|${WG_L2_STATE}|g; s|__WG_RATE__|${WG_RATE}|g; s|__WG_CONF__|${WG_CONF}|g" "$WG_WATCHDOG"
+    # 用 | 做分隔符时，值里若含 | 或 & 会写坏脚本——这正是 0.3.2 遗留的小 bug。
+    # 先转义反斜杠、&、分隔符 |，再做替换；单引号里的白名单也同样处理。
+    esc_sed(){ printf '%s' "$1" | sed 's/[\\&|]/\\&/g'; }
+    local _if _subnet _log _stall _l2s _l3s _l3 _unit _port _wl _rate _conf
+    _if=$(esc_sed "$WG_IF"); _subnet=$(esc_sed "$WG_SUBNET"); _log=$(esc_sed "$WG_WATCHLOG")
+    _stall=$(esc_sed "$WG_STALL_SEC"); _l2s=$(esc_sed "$WG_L2_STATE"); _l3s=$(esc_sed "$WG_L3_STATE")
+    _l3=$(esc_sed "$WG_L3"); _unit=$(esc_sed "$WG_SSH_UNIT"); _port=$(esc_sed "$WG_SSH_PORT")
+    _wl=$(esc_sed "$WG_SSH_WHITELIST"); _rate=$(esc_sed "$WG_RATE"); _conf=$(esc_sed "$WG_CONF")
+    sed -i "s|__WG_IF__|${_if}|g; s|__WG_SUBNET__|${_subnet}|g; s|__WG_LOG__|${_log}|g; s|__WG_STALL__|${_stall}|g; s|__WG_L2_STATE__|${_l2s}|g; s|__WG_L3_STATE__|${_l3s}|g; s|__WG_L3__|${_l3}|g; s|__WG_SSH_UNIT__|${_unit}|g; s|__WG_SSH_PORT__|${_port}|g; s|__WG_SSH_WHITELIST__|${_wl}|g; s|__WG_RATE__|${_rate}|g; s|__WG_CONF__|${_conf}|g" "$WG_WATCHDOG"
     chmod 755 "$WG_WATCHDOG"
 
     cat > "${WG_SYSTEMD_DIR}/wg-watchdog.service" <<EOS
@@ -794,10 +931,22 @@ cmd_check(){
     local now total stalled alive never
     now=$(date +%s); total=0; stalled=0; alive=0; never=0
     local report=""
+    # 与看门狗 L2 同判据：上一次的 rx/tx 从 state 读，本次从 transfer 读。
+    # 计数在涨 = 活跃，哪怕握手很旧；只有"计数不动 + 握手陈旧"才算停滞。
+    declare -A CHK_PREV=() CHK_CUR=()
+    while read -r pk rx tx rest; do
+        [ -n "${pk:-}" ] || continue
+        CHK_CUR["$pk"]="$rx $tx"
+    done < <(wg show "$WG_IF" transfer 2>/dev/null)
+    while read -r pk rx tx att last rest; do
+        [ -n "${pk:-}" ] || continue
+        CHK_PREV["$pk"]="$rx $tx"
+    done < <(cat "$WG_L2_STATE" 2>/dev/null)
+    local flow=0
     while IFS=$'\t' read -r pk hs tr; do
         [ -n "${pk:-}" ] || continue
         total=$((total+1))
-        local ep age txt mark
+        local ep age txt mark crx ctx prx ptx moving
         ep=$(wg show "$WG_IF" endpoints 2>/dev/null | awk -v k="$pk" '$1==k{print $2}')
         if [ "${hs:-0}" -eq 0 ]; then
             never=$((never+1))
@@ -806,21 +955,38 @@ cmd_check(){
             continue
         fi
         age=$(( now - hs ))
+        read -r crx ctx <<<"${CHK_CUR[$pk]:-0 0}"
+        read -r prx ptx <<<"${CHK_PREV[$pk]:-0 0}"
+        case "$crx" in ''|*[!0-9]*) crx=0 ;; esac
+        case "$ctx" in ''|*[!0-9]*) ctx=0 ;; esac
+        case "$prx" in ''|*[!0-9]*) prx=0 ;; esac
+        case "$ptx" in ''|*[!0-9]*) ptx=0 ;; esac
+        moving=0
+        # 没有上一轮基线时不能拿 0 当基线——历史累计流量会被误当成"正在增长"
+        if [ -n "${CHK_PREV[$pk]+x}" ] && { [ "$crx" -gt "$prx" ] || [ "$ctx" -gt "$ptx" ]; }; then
+            moving=1
+        fi
         # 阈值必须和看门狗一致，否则同一 peer 会有两个互相矛盾的结论
-        if [ "$age" -le "$WG_STALL_SEC" ]; then
+        if [ "$age" -le "$WG_STALL_SEC" ] || [ "$moving" -eq 1 ]; then
             alive=$((alive+1)); mark="[ OK ]"
+            [ "$moving" -eq 1 ] && flow=$((flow+1))
             _CHECK_PEERS+=("${pk:0:12}…"$'\t'"active")
         else
             stalled=$((stalled+1)); mark="[WARN]"
             _CHECK_PEERS+=("${pk:0:12}…"$'\t'"stalled")
             war=$((war+1))
         fi
-        txt=$(printf '  %s %s  %-22s 握手 %s 秒前\n' "$mark" "${pk:0:12}…" "${ep:-none}" "$age")
+        if [ "$moving" -eq 1 ] && [ "$age" -gt "$WG_STALL_SEC" ]; then
+            txt=$(printf '  %s %s  %-22s 握手 %s 秒前（陈旧但流量在涨，判为活跃）\n' "$mark" "${pk:0:12}…" "${ep:-none}" "$age")
+        else
+            txt=$(printf '  %s %s  %-22s 握手 %s 秒前\n' "$mark" "${pk:0:12}…" "${ep:-none}" "$age")
+        fi
         report+="$txt"$'\n'
     done < <(wg show "$WG_IF" latest-handshakes 2>/dev/null | while read -r k t; do
                  tr=$(wg show "$WG_IF" transfer 2>/dev/null | awk -v kk="$k" '$1==kk{print $2"/"$3}')
                  printf '%s\t%s\t%s\n' "$k" "$t" "$tr"
              done)
+    [ "$flow" -gt 0 ] && info "有 $flow 个 peer 握手时间陈旧但流量在增长，按活跃处理（0.3.5 起与看门狗同判据）"
 
     if [ "$total" -eq 0 ]; then
         warn "没有任何 peer 配置"; CHK_LINE WARN "没有任何 peer 配置"
@@ -977,6 +1143,7 @@ cmd_install(){
 
 cmd_add(){
     need_root
+    lock_config
     local name="${1:-}"
     [ -n "$name" ] || { read -r -p "用户名: " name; }
     [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "用户名只能用字母/数字/下划线/连字符"
@@ -986,7 +1153,8 @@ cmd_add(){
     pub=$(write_client_conf "$name")
     # 同一公钥追加两次会让 wg syncconf 直接报错，先挡住
     if grep -q "PublicKey = $pub" "$WG_CONF" 2>/dev/null; then
-        rm -f "${WG_CONF_DIR}/${name}.conf"
+        # 回滚必须连 .key 一起清：留下孤儿私钥既占空间又会误导下次 add
+        rm -f "${WG_CONF_DIR}/${name}.conf" "${WG_CONF_DIR}/${name}.key"
         die "该公钥已在 wg0.conf 中（$name 与已有 peer 重复），已回滚"
     fi
     caddr=$(grep '^Address' "${WG_CONF_DIR}/${name}.conf" | awk '{print $3}')
@@ -996,10 +1164,12 @@ cmd_add(){
     sync_conf
     ok "已添加用户 $name：${WG_CONF_DIR}/${name}.conf"
     cmd_qr "$name"
+    unlock_config
 }
 
 cmd_rm(){
     need_root
+    lock_config
     local name="${1:-}"
     [ -n "$name" ] || { read -r -p "要删除的用户名: " name; }
     [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "用户名不合法"
@@ -1012,6 +1182,7 @@ cmd_rm(){
     rm -f "${WG_CONF_DIR}/${name}.conf" "${WG_CONF_DIR}/${name}.key"
     sync_conf
     ok "已删除用户 $name"
+    unlock_config
 }
 
 cmd_list(){
@@ -1128,7 +1299,7 @@ MTU = $WG_MTU
 PublicKey = $s2
 Endpoint = ${srv}:${port}
 AllowedIPs = 0.0.0.0/0, ::/0
-PersistentKeepalive = 25
+$(keepalive_line)
 EOF
 }
 
@@ -1179,6 +1350,7 @@ EOR
 
 cmd_batch(){
     need_root
+    lock_config
     # 先摘出 --reuse 标志，剩下的按位置解析，这样 `batch --reuse 10 300` 和
     # `batch 10 300 --reuse` 都能用
     local reuse=0 pos=()
@@ -1334,6 +1506,7 @@ cmd_batch(){
     info "服务端已生效，客户端导入即可用；zip 内含全部私钥，发出后请删除"
     info "删除某个客户端：wg-relay rm ${name_prefix}${start}（不动其余设备）"
     info "批量前的配置备份：$bak"
+    unlock_config
 }
 
 batch_drop_confs(){   # $1=前缀 $2=起始 $3=个数：清掉这批可能已落盘的 .conf/.key
@@ -1398,6 +1571,13 @@ wg-relay (AI-Wireguard) $WG_VERSION build $WG_BUILD — WireGuard 中继标准�
   WG_RP_FILTER=2             反向路径校验：2=松散（VPN 中继正解），1=严格会丢回程包
   WG_BOOT_UNIT=1             生成开机恢复单元 wg-relay-boot.service（RHEL 系必需，Debian 也无害）
   WG_UPDATE_URL=<url>        自升级检查地址（默认指向 GitHub 仓库）
+  WG_UPDATE_SHA256=<hex>     设置后强制校验下载脚本的 sha256；建议配合固定 commit 的 URL 使用
+  WG_L3=1                    看门狗 L3 SSH 控制面只读观测（默认开；设 0 关闭）
+  WG_SSH_UNIT=sshd           sshd 的 systemd 单元名（Debian 系可能是 ssh）
+  WG_SSH_PORT=22             SSH 端口，L3 用它判断监听与统计连接
+  WG_SSH_WHITELIST="<ip...>" 额外白名单（空格分隔），被 fail2ban 误封时自动解封
+  WG_KEEPALIVE=25            客户端 PersistentKeepalive 秒数；设 0 不写该字段
+  WG_LOCK=1                  add/batch/rm 并发锁（有 flock 才启用）
 
 典型用法:
   wg-relay check            先只读体检
@@ -1425,6 +1605,29 @@ remote_fetch(){   # $1 = 输出文件；成功 0
 
 remote_version(){ grep -m1 '^WG_VERSION=' "$1" 2>/dev/null | cut -d'"' -f2; }
 remote_build(){ grep -m1 '^WG_BUILD=' "$1" 2>/dev/null | cut -d'"' -f2; }
+
+# 供应链：默认从 main 拉脚本并以 root 执行，无签名/固定校验。设了 WG_UPDATE_SHA256
+# 就强制校验下载内容；没设也不阻断，但会在升级时提示固定 commit。
+verify_remote_sha256(){   # $1=下载文件；0=通过或未设置，非 0=不匹配/算不了
+    [ -n "$WG_UPDATE_SHA256" ] || return 0
+    local got want
+    want=$(printf '%s' "$WG_UPDATE_SHA256" | tr 'A-F' 'a-f')
+    if has sha256sum; then
+        got=$(sha256sum "$1" 2>/dev/null | awk '{print $1}')
+    elif has shasum; then
+        got=$(shasum -a 256 "$1" 2>/dev/null | awk '{print $1}')
+    fi
+    if [ -z "$got" ]; then
+        warn "诊断：无法计算下载脚本的 sha256（缺少 sha256sum/shasum），拒绝升级"
+        return 1
+    fi
+    if [ "$got" != "$want" ]; then
+        warn "诊断：下载脚本 sha256 不匹配（期望 $want，实际 $got）"
+        return 1
+    fi
+    ok "下载脚本 sha256 校验通过"
+    return 0
+}
 
 preflight_upgrade(){   # $1 = 新脚本；0 = 可以升，非 0 = 拒绝
     local new="$1" f=0 avail
@@ -1458,6 +1661,16 @@ cmd_upgrade(){
         warn "手工升级：按 README「部署」方式二把新脚本传到 $target，再跑 repair"
         return 1
     fi
+    # 供应链：设了摘要就先校验；从 main 拉且没设摘要时只提示，不阻断旧用法
+    if ! verify_remote_sha256 "$tmp"; then
+        rm -f "$tmp"
+        die "远端脚本校验失败，未做任何改动"
+    fi
+    case "$WG_UPDATE_URL" in
+        */main/*)
+            [ -n "$WG_UPDATE_SHA256" ] || warn "提示：正在从 main 分支拉取脚本并以 root 执行；建议把 WG_UPDATE_URL 固定到某个 commit，并设置 WG_UPDATE_SHA256"
+            ;;
+    esac
     cur="$WG_VERSION"; new=$(remote_version "$tmp")
     curbuild="$WG_BUILD"; newbuild=$(remote_build "$tmp")
     if [ -z "$new" ]; then rm -f "$tmp"; die "远端脚本里读不到版本号，拒绝升级"; fi

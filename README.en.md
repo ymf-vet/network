@@ -1,7 +1,15 @@
 # AI-Wireguard · WireGuard Relay Kit
 
-**Version 0.3.2** · Open source (MIT license, see [LICENSE](LICENSE)).
+**Version 0.3.5** · Open source (MIT license, see [LICENSE](LICENSE)).
 [中文文档](README.md)
+
+What changed in 0.3.5: a static review and a Rocky Linux 8.4 field report are now
+in the code. The core fix: the watchdog L2 no longer treats a stale handshake as
+a dead peer — it uses `wg show transfer` rx/tx counters, and only clears an
+endpoint when traffic is static **and** the handshake is stale. An L3 SSH
+control-plane observer was added (read-only; the only action is unbanning a
+whitelisted IP mis-banned by fail2ban). Supply-chain verification
+(`WG_UPDATE_SHA256`), a flock config lock, and several small fixes landed too.
 
 What changed in 0.3.2: two field reports (a Debian 11 test report and a RHEL 8 /
 Rocky 8.4 deployment report) are now in the code instead of living as `sed` edits
@@ -42,8 +50,8 @@ wg-relay menu   interactive menu
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, ~1450 lines, idempotent |
-| `tests/run.sh` | Reproducible tests, 60 cases, no root and no real iptables needed |
+| `wg_relay.sh` | All functionality, ~1800 lines, idempotent (`wc -l wg_relay.sh` is authoritative) |
+| `tests/run.sh` | Reproducible tests, 69 cases, no root and no real iptables needed |
 | `tests/server-selftest.sh` | Server self-test: exercises the batch logic on a real server with temporary configs, auto-restores; run it before generating real configs |
 | `README.md` | Usage guide (Chinese) |
 | `README.en.md` | This file (English) |
@@ -52,7 +60,7 @@ wg-relay menu   interactive menu
 
 ## Status & Evolution
 
-**Version 0.3.2** — feature complete, production-ready for a single
+**Version 0.3.5** — feature complete, production-ready for a single
 machine. Open source software does not have to be perfect before release: ship
 what works, state the known limits honestly, and evolve from user feedback.
 
@@ -174,7 +182,14 @@ All optional.
 | `WG_MTU` | `1420` | Tunnel MTU. Drop to 1280 for TUN-style clients (mihomo/sing-box) |
 | `WG_SUBNET` | `10.9.0` | Internal prefix; the watchdog follows it |
 | `WG_IF` | `wg0` | Interface name |
-| `WG_UPDATE_URL` | GitHub raw URL | Where `upgrade` looks for a new version; point it at your own mirror if needed |
+| `WG_UPDATE_URL` | GitHub raw URL | Where `upgrade` looks for a new version; point it at your own mirror if needed. **Pin it to a commit raw URL in production** |
+| `WG_UPDATE_SHA256` | empty | When set, the downloaded script is verified before upgrade and rejected on mismatch; pair with a pinned commit |
+| `WG_L3` | `1` | Watchdog L3 SSH control-plane read-only observation; set `0` to disable |
+| `WG_SSH_UNIT` | `sshd` | systemd unit name for sshd (may be `ssh` on Debian) |
+| `WG_SSH_PORT` | `22` | SSH port used by L3 for listener check and connection count |
+| `WG_SSH_WHITELIST` | empty | Extra whitelist IPs (space-separated) auto-unbanned if fail2ban mis-bans them |
+| `WG_KEEPALIVE` | `25` | Client `PersistentKeepalive` seconds; `0` omits the field |
+| `WG_LOCK` | `1` | `flock` mutex for `add`/`batch`/`rm` (skipped automatically without flock) |
 
 ## Self-upgrade
 
@@ -207,7 +222,7 @@ not upgradable right now**:
 [FAIL] 检测到 0.4，但当前环境不适合升级，未做任何改动。修好上面的问题后再跑 wg-relay upgrade
 ```
 
-**Which build is installed?** `wg-relay version` prints `0.3.2 (build 2026-12-13)`, and the
+**Which build is installed?** `wg-relay version` prints `0.3.5 (build 2026-12-17)`, and the
 first line of `check` carries the same stamp. When one version number has been patched
 several times, that line is how you tell your copy from the server's.
 
@@ -250,22 +265,73 @@ changes to the script no longer pass through your confirmation.
 - If `iptables-persistent` is missing, `repair` tries to install it; if that
   fails it says plainly that the rules will be lost on reboot
 
-**Watchdog (two layers, every 2 minutes)**
+**Watchdog (three layers, every 2 minutes)**
 - **L1 interface layer**: wg0 missing, address lost, `FORWARD` policy flipped back
   to ACCEPT, or rate-limit rule flushed → restart the interface and reconfigure
-- **L2 session layer**: peer handshake stalled for over `WG_STALL_SEC` → clear the
-  endpoint to force renegotiation
+- **L2 session layer (traffic-based since 0.3.5)**: `wg show transfer` rx/tx
+  counters growing = alive, even if the handshake timestamp is old. Only when
+  both counters are static **and** the handshake is older than `WG_STALL_SEC`
+  does it clear the endpoint to force renegotiation
+  - The old logic only looked at `latest-handshakes` (that is rekey time, not
+    whether data is flowing), so an active peer that had not rekeyed yet could be
+    misjudged as stalled and have its endpoint cleared
   - This is the fix for "tunnel goes dead after the client's home IP changes".
-    The original watchdog only checked the interface and had no idea the
-    handshake had stopped
-  - Peers that never handshaked are left alone (`epoch=0` is skipped)
+    Peers that never handshaked are left alone (`epoch=0` is skipped)
   - **Backoff**: after clearing a peer once, waits 5/10/15… minutes (capped at 60)
     before touching the same peer again, so an offline device is not acted on
     every 2 minutes or spammed into the log
+- **L3 SSH control plane (new in 0.3.5, on by default)**: read-only observation of
+  sshd status, `:22` listener, `sshd -t`/`sshd -T`, fail2ban status and
+  whitelist mis-bans, and conntrack count. Logs only on state change. The only
+  automatic action is unbanning a whitelisted IP mis-banned by fail2ban. It never
+  edits sshd config, changes authentication, or restarts sshd. Set `WG_L3=0` to
+  disable
 - Log at `/var/log/wg-watchdog.log` with a bundled `logrotate` rule
 
 **What self-healing never touches**: keys, port, client configs. Rerunning
 `repair` will not invalidate the config on your phone.
+
+## What 0.3.5 Fixed
+
+Sources: a static review and a Rocky Linux 8.4 field report (both from 12-15).
+The rule is unchanged: a report only counts as fixed once it is in the code.
+
+### Core defect: L2 treated "stale handshake" as "dead peer"
+
+`latest-handshakes` records key renegotiation (rekey) time, not whether data is
+flowing. An active peer that has not rekeyed can go hours without a fresh
+handshake; clearing its endpoint on that basis is a false positive, and `check`
+shared the same mistake.
+
+- **L2 liveness now uses traffic**: reads `wg show transfer` rx/tx counters.
+  Stalled only when both are unchanged **and** the handshake is stale; growing
+  counters count as active even with an 11-hour-old handshake
+- **State file is now `pk rx tx attempt last`**; reads take the last matching
+  line so duplicate rows cannot resurrect an old value
+- **`check` shares the same criterion** and reports "handshake stale but traffic
+  growing → active"
+- Existing backoff (5/10/15… up to 60 min) and the never-handshaked skip remain
+
+### L3 SSH control plane (on by default, `WG_L3=0` disables)
+
+- Read-only: sshd status, SSH port listener, `sshd -t`, `sshd -T` auth params,
+  fail2ban status/bans, conntrack count
+- State-change-only logging (`/run/wg-watchdog.l3`)
+- **Only automatic action**: unban a whitelisted IP mis-banned by fail2ban
+  (whitelist = fail2ban `ignoreip` + `WG_SSH_WHITELIST`)
+- Boundary: never edits sshd config, changes auth, restarts sshd, or installs
+  security software
+
+### Also fixed
+
+| Item | Now |
+|---|---|
+| Doc drift | Line counts no longer hardcoded in README; ROADMAP states the 1300 cap is for effective code lines; script header build matches `WG_BUILD` |
+| Supply chain | New `WG_UPDATE_SHA256`: when set, the downloaded script is verified before upgrade and rejected on mismatch; pulling from `main` without it prints a warning suggesting a pinned commit |
+| `add` rollback | Public-key collision rollback now removes `.key` as well as `.conf` |
+| Watchdog sed interpolation | Escapes `\`, `&`, `|` before substitution so special characters in `WG_IF`/`WG_SUBNET` cannot corrupt the generated script |
+| Concurrency | `flock` mutex around `add`/`batch`/`rm` (silently skipped where flock is unavailable) |
+| Client keepalive | `WG_KEEPALIVE` configurable (default 25; set 0 to omit the line) |
 
 ## What 0.3.2 Fixed
 
@@ -299,7 +365,7 @@ script-under-test invoked the **real iptables** and rewrote the host's INPUT rat
 rule to the test port — the test polluted a production firewall.
 
 Fixed with `hide_has()`: "command does not exist" is now a fact the test declares,
-not an accident of the environment. All 60 cases now touch nothing on the host.
+not an accident of the environment. The suite (60 cases in 0.3.2, 69 since 0.3.5) touches nothing on the host.
 
 ### Diagnostics
 
@@ -557,7 +623,7 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 60 cases
+bash tests/run.sh          # 69 cases
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
 
