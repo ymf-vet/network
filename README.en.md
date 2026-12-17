@@ -50,7 +50,7 @@ wg-relay menu   interactive menu
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, ~1800 lines, idempotent (`wc -l wg_relay.sh` is authoritative) |
+| `wg_relay.sh` | All functionality, 1800 lines (1466 code, 135 blank, 199 comment), idempotent |
 | `tests/run.sh` | Reproducible tests, 69 cases, no root and no real iptables needed |
 | `tests/server-selftest.sh` | Server self-test: exercises the batch logic on a real server with temporary configs, auto-restores; run it before generating real configs |
 | `README.md` | Usage guide (Chinese) |
@@ -326,7 +326,7 @@ shared the same mistake.
 
 | Item | Now |
 |---|---|
-| Doc drift | Line counts no longer hardcoded in README; ROADMAP states the 1300 cap is for effective code lines; script header build matches `WG_BUILD` |
+| Doc drift | README line count unified to the measured basis (`wc -l` 1800 = 1466 code + 135 blank + 199 comment); ROADMAP cap restated as 1500 effective code lines; script header build matches `WG_BUILD` |
 | Supply chain | New `WG_UPDATE_SHA256`: when set, the downloaded script is verified before upgrade and rejected on mismatch; pulling from `main` without it prints a warning suggesting a pinned commit |
 | `add` rollback | Public-key collision rollback now removes `.key` as well as `.conf` |
 | Watchdog sed interpolation | Escapes `\`, `&`, `|` before substitution so special characters in `WG_IF`/`WG_SUBNET` cannot corrupt the generated script |
@@ -634,6 +634,30 @@ There is also a self-test that runs **on the real server**: `tests/server-selfte
 The mock suite checks script logic; the server self-test additionally checks that the
 script logic matches your actual environment (subnet, installed version, zip, address
 accounting). Run it before your first `batch` — see "Generate clients in bulk".
+
+### Real-server verification (0.3.5)
+
+Beyond the mock suite, the 0.3.5 candidate was run **read-only** on a real relay box
+(**Rocky Linux 8.4 / RHEL 8 + firewalld**, 1 core / 977M, kernel 4.18), without deploying
+or touching the live config:
+
+- `bash -n` passes; the script's own `version` prints `0.3.5 (build 2026-12-17)`
+- `check`: 0 FAIL / 2 WARN (same as 0.3.2 — ambient firewalld and one stalled peer)
+- `check --json`: valid JSON, `peers` reports `stalled` correctly
+- `wg show transfer` rx/tx counters and `latest-handshakes` are both readable on this
+  box — the data source L2 traffic-liveness depends on works with RHEL 8.4's `wireguard-tools`
+
+The full `tests/run.sh` suite was **not** run on that server (it is a mock suite, designed
+to run locally), and no `install`/`upgrade` was performed — those change the live
+interface and need a scheduled window. The mock suite covers logic and rule text; real-server
+verification covers "does the script parse on the target distro, are the data sources
+readable, is the output sane".
+
+> That server currently runs 0.3.2's `wg-relay` plus a three-layer watchdog patched in place on 12-15
+> (`/usr/local/bin/wg-watchdog.sh`), whose state files are `/run/wg-watchdog.state` and
+> `/run/wg-watchdog-l3.state`; 0.3.5 goes back to `/run/wg-watchdog.l2` and `/run/wg-watchdog.l3`.
+> **After upgrading to 0.3.5 and regenerating the watchdog the old state files are abandoned**;
+> the first run is treated as having no history, which is expected.
 
 Nothing touches the real system: `iptables`/`wg`/`systemctl`/`ip`/`apt-get`/`curl` are
 replaced by mocks that record calls and keep state files, so it runs as a normal

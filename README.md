@@ -21,7 +21,7 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，约 1800 行，幂等（行数以 `wc -l wg_relay.sh` 为准） |
+| `wg_relay.sh` | 全部功能，1800 行（有效代码 1466、空行 135、注释 199），幂等 |
 | `tests/run.sh` | 可复现测试，69 个用例，不需要 root、不需要真实 iptables |
 | `tests/server-selftest.sh` | 服务器自检：在真实服务器上走一遍 batch 逻辑（临时配置、自动恢复），全过再批量生成真实配置 |
 | `README.md` | 本文件（怎么用，中文） |
@@ -300,7 +300,7 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 
 | 项 | 现在 |
 |---|---|
-| 文档漂移 | README 行数改为不写死具体值；ROADMAP 行数口径改为"有效代码行 1300 为软上限"；脚本头 build 与 `WG_BUILD` 统一 |
+| 文档漂移 | README 行数统一为实测口径（`wc -l` 1800 行 = 有效代码 1466 + 空行 135 + 注释 199）；ROADMAP 行数上限改为"有效代码行 1500 为软上限"；脚本头 build 与 `WG_BUILD` 统一 |
 | 供应链 | 新增 `WG_UPDATE_SHA256`：设置后升级前强制校验下载脚本摘要，不匹配拒绝；从 main 拉取且未设摘要时给出提示，建议固定 commit |
 | `add` 回滚残留 | 撞公钥回滚时连 `.key` 一起删除，不再留下孤儿私钥 |
 | 看门狗 sed 插值 | 对 `\`、`&`、`|` 转义后再替换，`WG_IF`/`WG_SUBNET` 含特殊字符不会写坏脚本 |
@@ -613,6 +613,27 @@ Linux 上几秒跑完；Windows 的 Git Bash 里会因为每次进程创建都�
 另外有一份**跑在真实服务器上**的自检 `tests/server-selftest.sh`：mock 测的是脚本逻辑，
 自检修的是"脚本逻辑 + 你这台服务器的真实环境"（网段、已装版本、zip、地址口径）是否匹配。
 第一次用 `batch` 前建议先跑它，详见「批量生成客户端」一节。
+
+### 真实服务器实测（0.3.5）
+
+mock 之外，0.3.5 候选脚本在一台 **Rocky Linux 8.4 / RHEL 8 系 + firewalld** 的真实中继机
+（1 核 977M，内核 4.18，libc/kmod 路径）上以**只读方式**跑过一遍，不部署、不改线上配置：
+
+- `bash -n` 语法通过；脚本内 `version` 打印 `0.3.5 (build 2026-12-17)`
+- `check`：0 FAIL / 2 WARN（与 0.3.2 一致，WARN 是 ambient 的 firewalld 与一个停滞 peer）
+- `check --json`：输出合法 JSON，`peers` 字段正确给出 `stalled` 状态
+- `wg show transfer` 的 rx/tx 计数与 `latest-handshakes` 的握手时间在这台机器上都能读到，
+  L2 流量判活依赖的数据源在 RHEL 8.4 的 `wireguard-tools` 上可用
+
+**没有**在这台服务器上跑完整套 `tests/run.sh`（它是 mock 测试，本就设计为在本地跑），
+也**没有**做 `install` / `upgrade` 这类会改动线上接口的动作——那是对现有客户端的破坏性变更，
+要单独安排窗口。mock 套件覆盖逻辑与规则文本，真实服务器实测覆盖"脚本在目标发行版上能否解析、
+数据源是否可读、输出是否正常"。
+
+> 这台服务器上现役的是 0.3.2 的 `wg-relay` 加上一份 12-15 就地修过的三层看门狗（`/usr/local/bin/wg-watchdog.sh`），
+> 它的状态文件名是 `/run/wg-watchdog.state` 与 `/run/wg-watchdog-l3.state`；0.3.5 改回
+> `/run/wg-watchdog.l2` 与 `/run/wg-watchdog.l3`。**升级到 0.3.5 并重新生成看门狗后，旧状态文件会被弃用**，
+> 第一次运行按"无历史基线"处理，属预期行为。
 
 测试不碰真实系统：`iptables`/`wg`/`systemctl`/`ip`/`apt-get`/`curl` 全部被替换成
 "记录调用 + 维护状态文件"的 mock，所以普通用户身份、Windows 的 Git Bash 里都能跑。
