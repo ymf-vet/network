@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AI-Wireguard — WireGuard 中继标准包，单文件自足，幂等
-# 版本：0.3.5  build 2026-12-17（开源，MIT 许可；详见 LICENSE）
+# 版本：0.3.5  build 2026-12-26（开源，MIT 许可；详见 LICENSE）
 # 子命令：repair 修复 / install 重装 / upgrade 自升级 / add·batch·rm·qr·list 用户管理
 #         check [--json] 体检 / status 原始状态 / watchdog 看门狗 / help 帮助 / menu 菜单
 # 看门狗三层：L1 接口与防火墙自愈；L2 peer 流量判活（握手陈旧≠掉线）；L3 SSH 控制面只读观测
@@ -18,7 +18,7 @@ umask 077
 WG_VERSION="0.3.5"
 # 构建标识：同一个版本号可能改过多次，光看版本号分不清装的是哪个。
 # 用日期，天然单调，可以直接比较大小；`wg-relay version` 会打印出来。
-WG_BUILD="2026-12-17"
+WG_BUILD="2026-12-26"
 
 WG_CONF_DIR="${WG_CONF_DIR:-/etc/wireguard}"
 WG_IF="${WG_IF:-wg0}"

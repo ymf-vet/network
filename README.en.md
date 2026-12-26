@@ -64,7 +64,7 @@ wg-relay menu   interactive menu
 machine. Open source software does not have to be perfect before release: ship
 what works, state the known limits honestly, and evolve from user feedback.
 
-**2026-12-19 field feedback folded in (version stays 0.3.5):** client configs no
+**2026-12-19 field feedback folded in (version stays 0.3.5, build 2026-12-26):** client configs no
 longer hardcode `AllowedIPs = 0.0.0.0/0, ::/0` — the default is IPv4-only, with
 `WG_ALLOWED_IPS` for operators who actually have IPv6 egress (a `::/0` route on an
 IPv4-only VPS creates a black hole that slows page loads). `check` also verifies
@@ -233,7 +233,7 @@ not upgradable right now**:
 [FAIL] 检测到 0.4，但当前环境不适合升级，未做任何改动。修好上面的问题后再跑 wg-relay upgrade
 ```
 
-**Which build is installed?** `wg-relay version` prints `0.3.5 (build 2026-12-17)`, and the
+**Which build is installed?** `wg-relay version` prints `0.3.5 (build 2026-12-26)`, and the
 first line of `check` carries the same stamp. When one version number has been patched
 several times, that line is how you tell your copy from the server's.
 
