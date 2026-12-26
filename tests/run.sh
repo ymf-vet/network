@@ -80,6 +80,7 @@ reset_env(){
     unset WG_RATE 2>/dev/null || true      # 让脚本用自带默认值，用例需要时再显式给
     export WG_STALL_SEC="180"
     export WG_DNS="1.1.1.1, 8.8.8.8"
+    unset WG_ALLOWED_IPS 2>/dev/null || true
     export WG_SERVER_IP="203.0.113.10"
     unset WG_SKIP_PERSIST_INSTALL 2>/dev/null || true
     unset FAKE_REMOTE 2>/dev/null || true
@@ -345,7 +346,7 @@ EOF
 seed_healthy_firewall(){   # 一套完整规则，供看门狗 L1 判定"健康"
     # shellcheck disable=SC2129  # 逐条追加意图明确，合并重定向反而难读
     # 规则已落盘：0.3.2 起"未持久化"是 FAIL（重启必断网），健康场景必须带上它
-    [ -f "$WG_RULES" ] || printf '# mock rules\n-A INPUT -p udp -m hashlimit --hashlimit-name wg-limit -j DROP\n' > "$WG_RULES"
+    [ -f "$WG_RULES" ] || printf '# mock rules\n-A INPUT -p udp -m hashlimit --hashlimit-above 1000/sec --hashlimit-burst 2000 --hashlimit-name wg-limit -j DROP\n' > "$WG_RULES"
     printf 'filter|FORWARD|-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' >> "$IPT_STATE"
     printf 'filter|FORWARD|-i wg0 -j ACCEPT\n' >> "$IPT_STATE"
     printf 'filter|FORWARD|-o wg0 -j ACCEPT\n' >> "$IPT_STATE"
@@ -1294,6 +1295,60 @@ t_check_traffic_alive(){
     assert_contains "$out" "流量在涨" "要说明判活依据"
 }
 
+t_client_allowedips_no_ipv6_default(){
+    load
+    seed_server_conf
+    (cmd_repair) >/dev/null 2>&1
+    local c out rc
+    c=$(cat "${WG_CONF_DIR}/client.conf")
+    assert_contains "$c" "AllowedIPs = 0.0.0.0/0" "默认客户端配置必须转发 IPv4"
+    assert_not_contains "$c" "::/0" "无 IPv6 出口的服务器不应默认写 ::/0（会黑洞拖慢）"
+
+    out=$( (cmd_add phone) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "add 应成功"
+    c=$(cat "${WG_CONF_DIR}/phone.conf" 2>/dev/null)
+    assert_contains "$c" "AllowedIPs = 0.0.0.0/0" "add 生成的配置也要用默认 AllowedIPs"
+    assert_not_contains "$c" "::/0" "add 生成的配置同样不该默认带 ::/0"
+
+    WG_ALLOWED_IPS="0.0.0.0/0, ::/0"; export WG_ALLOWED_IPS
+    out=$( (cmd_add v6) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "有 IPv6 出口时应能显式开启"
+    assert_contains "$(cat "${WG_CONF_DIR}/v6.conf" 2>/dev/null)" "AllowedIPs = 0.0.0.0/0, ::/0" \
+        "WG_ALLOWED_IPS 应覆盖默认值"
+}
+
+t_check_flags_watchdog_rate_drift(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    (install_watchdog) >/dev/null 2>&1
+    # 只改了 WG_RATE 没跑 repair：iptables 与看门狗都还是旧值 1000
+    WG_RATE=5000; export WG_RATE
+    local out
+    out=$( (cmd_check) 2>&1 )
+    assert_contains "$out" "看门狗限速 RATE=1000 与 WG_RATE=5000 不一致" \
+        "check 要指出看门狗 L1 会补回旧限速值"
+    (cmd_repair) >/dev/null 2>&1
+    out=$( (cmd_check) 2>&1 )
+    assert_not_contains "$out" "看门狗限速" "repair 同步三处后不应再告警"
+}
+
+t_check_flags_persist_rate_drift(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    (install_watchdog) >/dev/null 2>&1
+    # 只把落盘规则的限速改成 5000，运行态与看门狗仍是 1000
+    printf '# mock rules\n-A INPUT -p udp -m hashlimit --hashlimit-above 5000/sec --hashlimit-burst 10000 --hashlimit-name wg-limit -j DROP\n' > "$WG_RULES"
+    local out
+    out=$( (cmd_check) 2>&1 )
+    assert_contains "$out" "防火墙落盘规则限速值与 WG_RATE=1000 不一致" \
+        "check 要核对落盘数值，不能只看规则是否存在"
+    (cmd_repair) >/dev/null 2>&1
+    out=$( (cmd_check) 2>&1 )
+    assert_not_contains "$out" "防火墙落盘规则限速值" "repair 重写落盘规则后不应再告警"
+}
+
 # ---------------------------------------------------------------- 运行
 ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_p1_1_systemd_takeover t_p1_2_rate_default t_p1_2_rate_configurable t_p1_3_persist
@@ -1318,7 +1373,9 @@ ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_batch_no_reuse_by_default t_batch_orphan_conf_not_reused t_batch_orphan_not_in_holes
      t_watchdog_l2_traffic_alive t_watchdog_l3_observe t_watchdog_l3_whitelist_unban
      t_add_rollback_removes_key t_upgrade_sha256_mismatch t_upgrade_sha256_ok
-     t_watchdog_sed_special t_config_lock t_check_traffic_alive t_menu_order)
+     t_watchdog_sed_special t_config_lock t_check_traffic_alive t_menu_order
+     t_client_allowedips_no_ipv6_default t_check_flags_watchdog_rate_drift
+     t_check_flags_persist_rate_drift)
 
 echo "AI-Wireguard 测试套件  (bash $BASH_VERSION)"
 echo "脚本：$SCRIPT"

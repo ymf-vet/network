@@ -21,8 +21,8 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，1800 行（有效代码 1466、空行 135、注释 199），幂等 |
-| `tests/run.sh` | 可复现测试，70 个用例，不需要 root、不需要真实 iptables |
+| `wg_relay.sh` | 全部功能，1823 行（有效代码 1483、空行 135、注释 205），幂等 |
+| `tests/run.sh` | 可复现测试，73 个用例，不需要 root、不需要真实 iptables |
 | `tests/server-selftest.sh` | 服务器自检：在真实服务器上走一遍 batch 逻辑（临时配置、自动恢复），全过再批量生成真实配置 |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
@@ -37,6 +37,11 @@ wg-relay menu  交互菜单
 
 **0.3.5 修了什么**：一句话概括是"**握手旧不等于掉线；报告里的现场修复要回流到代码**"。
 明细见下方「0.3.5 修了什么」。
+
+**12-19 实机体检反馈的回流（2026-12-26，版本仍为 0.3.5）**：吸收 `vps113` 的 12-19 体检手册，修了两处不合理：
+① 客户端配置不再硬编码 `AllowedIPs = 0.0.0.0/0, ::/0`，默认只给 `0.0.0.0/0`，改由 `WG_ALLOWED_IPS` 控制——服务器没有 IPv6 出口时 `::/0` 会造成 IPv6 黑洞，拖慢网页首开；
+② `check` 增加"看门狗 `RATE` 与 `WG_RATE` 一致"的只读核对，避免"此刻 iptables 正常、下次 L1 自愈却把旧限速补回来"。
+**刻意没改的**：`WG_RATE` 默认仍是 1000、`WG_DNS` 默认仍是 `1.1.1.1, 8.8.8.8`——两者均可环境变量覆盖，且实测表明单纯放宽限速不会变快（瓶颈在跨境链路）；dnsmasq、BBR、health_monitor 属服务器运维动作，按 ROADMAP 边界不进脚本。
 
 **0.3.2 修了什么**：一句话概括是"把两份报告都落进代码，而不是留在服务器上"。
 明细见下方「0.3.2 修了什么」。
@@ -158,9 +163,10 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `WG_SERVER_IP` | 自动检测 | 服务器公网 IP。自动检测失败（或机器在 NAT 后面）时指定 |
-| `WG_RATE` | `1000` | UDP 限速，包/秒/单 IP。默认值已高于常见家宽链路，不再是瓶颈。调低会导致下行远低于预期，判据是 `iptables -L INPUT -v` 里 DROP 计数持续增长 |
+| `WG_RATE` | `1000` | UDP 限速，包/秒/单 IP。默认值有实测依据（放宽到 20000 也不会更快，瓶颈在跨境链路）。若 `iptables -L INPUT -v` 里 DROP 持续增长确认为撞限流，可设 `WG_RATE=10000`，改完必须跑 `wg-relay repair` 同步看门狗与落盘规则，`check` 会核对三处一致 |
 | `WG_STALL_SEC` | `180` | 握手停滞阈值，`check` 与看门狗共用同一个值 |
-| `WG_DNS` | `1.1.1.1, 8.8.8.8` | 写进客户端配置的 DNS |
+| `WG_DNS` | `1.1.1.1, 8.8.8.8` | 写进客户端配置的 DNS；服务器侧自建隧道内 DNS 时用 `WG_DNS` 指向它 |
+| `WG_ALLOWED_IPS` | `0.0.0.0/0` | 客户端 `AllowedIPs`。服务器无 IPv6 出口时不要加 `::/0`（进隧道后黑洞，网页首开变慢）；确有 IPv6 出口时显式设 `"0.0.0.0/0, ::/0"` |
 | `WG_MTU` | `1420` | 隧道 MTU。走 TUN 类客户端（mihomo/sing-box）时可降到 1280 |
 | `WG_SUBNET` | `10.9.0` | 内网前缀，改看门狗会跟着改 |
 | `WG_IF` | `wg0` | 接口名 |
@@ -248,6 +254,8 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
     但也会**间接限制下行**——TCP 下载要靠回程 ACK，而 ACK 正好走这条规则。
     只看代码容易误判成"只限上行"，调参时会算错
   - 计数按**源 IP**：家宽 NAT 后面所有设备共用同一份配额，手机和电脑同时用是抢同一个 1000
+  - 限速值涉及三处：运行态 iptables、`wg-watchdog.sh` 的 `RATE`、`/etc/iptables/rules.v4`。
+    改 `WG_RATE` 后跑 `wg-relay repair` 同步；`check` 会逐一核对，防止 L1 自愈把旧值补回来
 - 改端口后自动清理旧端口的残留限速规则
 
 **持久化**
@@ -339,13 +347,16 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 **真实 iptables** 并把系统 INPUT 限速规则改成测试端口，也就是**测试污染了生产防火墙**。
 
 修法是 `hide_has()`：让"命令不存在"成为测试自己声明的事实，而不是环境偶然。
-这批用例（0.3.2 时 60 个，0.3.5 起 70 个）在任何机器上跑都不会碰真实系统。
+这批用例（0.3.2 时 60 个，0.3.5 起 70 个，12-19 反馈回流后 73 个）在任何机器上跑都不会碰真实系统。
 
 ### 体检增强
 
 - **`check --json`**：stdout 只输出一份结构化 JSON（`version`/`build`/`fail`/`warn`/`checks[]`/`peers[]`），
   中文段落走 stderr。AI 读 JSON 比读中文段落准，社区求助也便于贴。
 - **每一条 FAIL 都带下一步动作**（`运行 repair` / `运行 wg-relay watchdog` …），不再只是"哪里坏了"。
+- **限速三处一致**（12-19 反馈回流）：核对运行态 iptables、`wg-watchdog.sh` 的 `RATE`、`rules.v4`
+  落盘数值是否都等于当前 `WG_RATE`，不一致时给出 WARN 并指路 `repair`，
+  避免此刻正常、下次自愈却把旧限速补回来。
 - **shellcheck 零告警**：14 条（`wg_relay.sh` 8 条 + `tests/run.sh` 6 条）逐条就地 `disable` 并写明理由，
   无 error 级。属抑制型基线，见「已知限制」。
 - 测试用例从 33 增到 **52**，且不再把版本号写死（`CUR_VER`/`CUR_BUILD` 从被测脚本读），
@@ -491,6 +502,8 @@ reload 之后 `iptables -S FORWARD` 只剩 `-P FORWARD DROP`，`nat POSTROUTING`
 **3. 管理服务器时先停客户端隧道。**
 客户端 `AllowedIPs = 0.0.0.0/0` 会把**发往服务器公网 IP 的 SSH 也带进隧道**，然后被防火墙策略挡掉——
 管理通道自锁，只能从控制台救。要么先停隧道走公网，要么把服务器 IP 从客户端 `AllowedIPs` 里排除。
+默认客户端配置只写 `0.0.0.0/0`（不再带 `::/0`），是无 IPv6 出口 VPS 上避免 IPv6 黑洞的取舍；
+真有 IPv6 出口时用 `WG_ALLOWED_IPS` 显式开启。
 
 想让客户端"只能上网、摸不到服务器端口"，需要 `firewalld` 侧单独配一套策略，
 这属于发行版特定配置、不进脚本（脚本只保证转发通、FORWARD 默认 DROP）。
@@ -605,7 +618,7 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 70 个用例
+bash tests/run.sh          # 73 个用例
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
 

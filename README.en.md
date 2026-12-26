@@ -50,8 +50,8 @@ wg-relay menu   interactive menu
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, 1800 lines (1466 code, 135 blank, 199 comment), idempotent |
-| `tests/run.sh` | Reproducible tests, 70 cases, no root and no real iptables needed |
+| `wg_relay.sh` | All functionality, 1823 lines (1483 code, 135 blank, 205 comment), idempotent |
+| `tests/run.sh` | Reproducible tests, 73 cases, no root and no real iptables needed |
 | `tests/server-selftest.sh` | Server self-test: exercises the batch logic on a real server with temporary configs, auto-restores; run it before generating real configs |
 | `README.md` | Usage guide (Chinese) |
 | `README.en.md` | This file (English) |
@@ -63,6 +63,16 @@ wg-relay menu   interactive menu
 **Version 0.3.5** — feature complete, production-ready for a single
 machine. Open source software does not have to be perfect before release: ship
 what works, state the known limits honestly, and evolve from user feedback.
+
+**2026-12-19 field feedback folded in (version stays 0.3.5):** client configs no
+longer hardcode `AllowedIPs = 0.0.0.0/0, ::/0` — the default is IPv4-only, with
+`WG_ALLOWED_IPS` for operators who actually have IPv6 egress (a `::/0` route on an
+IPv4-only VPS creates a black hole that slows page loads). `check` also verifies
+that the watchdog's `RATE` and the persisted `rules.v4` limit both match the
+current `WG_RATE`, so L1 self-healing cannot silently restore an old limit. `WG_RATE` (1000) and `WG_DNS` stay as they are:
+both are overridable, and measurements show raising the limit alone does not help
+when the bottleneck is the cross-border link. dnsmasq, BBR, and health_monitor are
+server-side operations and deliberately stay out of the script.
 
 Known limitations:
 - Verified on **Ubuntu 18.04 + legacy iptables**, **Debian 11 + nf_tables**, and
@@ -176,9 +186,10 @@ All optional.
 | Variable | Default | Meaning |
 |---|---|---|
 | `WG_SERVER_IP` | auto-detect | Server public IP, for when auto-detection fails or the host is behind NAT |
-| `WG_RATE` | `1000` | UDP rate limit, packets/sec per IP. The default already exceeds typical home links |
+| `WG_RATE` | `1000` | UDP rate limit, packets/sec per IP. Deliberately conservative: raising it to 20000 did not improve throughput on a link-bound tunnel. If `iptables -L INPUT -v` shows DROP growing, set `WG_RATE=10000` and run `wg-relay repair` to sync the watchdog and persisted rules |
 | `WG_STALL_SEC` | `180` | Handshake stall threshold, shared by `check` and the watchdog |
-| `WG_DNS` | `1.1.1.1, 8.8.8.8` | DNS written into client configs |
+| `WG_DNS` | `1.1.1.1, 8.8.8.8` | DNS written into client configs; override to point at a tunnel-local resolver |
+| `WG_ALLOWED_IPS` | `0.0.0.0/0` | Client `AllowedIPs`. Do not add `::/0` without IPv6 egress (black hole); set `"0.0.0.0/0, ::/0"` explicitly if the server has IPv6 |
 | `WG_MTU` | `1420` | Tunnel MTU. Drop to 1280 for TUN-style clients (mihomo/sing-box) |
 | `WG_SUBNET` | `10.9.0` | Internal prefix; the watchdog follows it |
 | `WG_IF` | `wg0` | Interface name |
@@ -257,6 +268,9 @@ changes to the script no longer pass through your confirmation.
     it easy to assume "upstream only" and mis-size the value
   - Counted per **source IP**: everything behind one home NAT shares a single
     quota, so phone and laptop compete for the same 1000
+  - The value lives in three places: live iptables, `RATE` in `wg-watchdog.sh`,
+    and `/etc/iptables/rules.v4`. `repair` syncs all three; `check` compares them
+    so L1 self-healing cannot quietly restore an old value
 - Stale rate-limit rules from a previous port are cleaned up automatically
 
 **Persistence**
@@ -367,7 +381,8 @@ script-under-test invoked the **real iptables** and rewrote the host's INPUT rat
 rule to the test port — the test polluted a production firewall.
 
 Fixed with `hide_has()`: "command does not exist" is now a fact the test declares,
-not an accident of the environment. The suite (60 cases in 0.3.2, 70 since 0.3.5) touches nothing on the host.
+not an accident of the environment. The suite (60 cases in 0.3.2, 70 since 0.3.5,
+73 after the 12-19 feedback fold-in) touches nothing on the host.
 
 ### Diagnostics
 
@@ -537,7 +552,8 @@ covers it within 2 minutes; the real fix is running `wg-relay repair` right afte
 With `AllowedIPs = 0.0.0.0/0` on the client, SSH traffic to the server's public IP is routed
 into the tunnel and then dropped by the firewall policy — you lock yourself out and need
 console access. Either stop the tunnel first, or exclude the server IP from the client's
-`AllowedIPs`.
+`AllowedIPs`. The generated client config is IPv4-only by default (no `::/0`), which
+avoids the IPv6 black hole on servers without IPv6 egress; use `WG_ALLOWED_IPS` to opt in.
 
 Making clients "internet only, no server ports reachable" needs a separate firewalld
 policy on top; that is distribution-specific configuration and deliberately not in the
@@ -625,7 +641,7 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 70 cases
+bash tests/run.sh          # 73 cases
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
 

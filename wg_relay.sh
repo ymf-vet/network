@@ -6,7 +6,8 @@
 # 看门狗三层：L1 接口与防火墙自愈；L2 peer 流量判活（握手陈旧≠掉线）；L3 SSH 控制面只读观测
 # 用法：wg_relay.sh [repair|install|upgrade [--check|--yes]|add NAME|batch [N] [起]|rm NAME|qr NAME|list|check [--json]|status|watchdog|help|menu]
 # 环境变量：WG_SERVER_IP 公网 IP / WG_STALL_SEC 停滞阈值(180) / WG_RATE 限速包速率(1000)
-#           WG_DNS 客户端 DNS / WG_MTU 隧道 MTU(1420) / WG_SUBNET / WG_IF / WG_CONF_DIR
+#           WG_DNS 客户端 DNS / WG_ALLOWED_IPS 客户端路由(0.0.0.0/0) / WG_MTU 隧道 MTU(1420)
+#           WG_SUBNET / WG_IF / WG_CONF_DIR
 #           WG_RP_FILTER 反向路径校验模式(2) / WG_BOOT_UNIT 开机恢复单元(1) / WG_UPDATE_URL
 #           WG_UPDATE_SHA256 升级前校验远端脚本摘要 / WG_L3 SSH 控制面观测(1) / WG_SSH_UNIT / WG_SSH_PORT
 #           WG_SSH_WHITELIST 额外白名单 / WG_KEEPALIVE 客户端保活秒数(25) / WG_LOCK 配置并发锁(1)
@@ -24,6 +25,9 @@ WG_IF="${WG_IF:-wg0}"
 WG_SUBNET="${WG_SUBNET:-10.9.0}"
 WG_MTU="${WG_MTU:-1420}"
 WG_DNS="${WG_DNS:-1.1.1.1, 8.8.8.8}"
+# 客户端默认只转发 IPv4：大量 VPS 没有 IPv6 出口，写死 ::/0 会让 IPv6 流量进隧道后黑洞，
+# 表现为"网页首开很慢"。服务器确有 IPv6 出口时显式设 WG_ALLOWED_IPS="0.0.0.0/0, ::/0"。
+WG_ALLOWED_IPS="${WG_ALLOWED_IPS:-0.0.0.0/0}"
 WG_STALL_SEC="${WG_STALL_SEC:-180}"
 WG_RATE="${WG_RATE:-1000}"
 # 反向路径校验：1=严格，2=松散。WireGuard 是非对称路由——回程包从 wg0 进来、
@@ -300,7 +304,7 @@ MTU = $WG_MTU
 [Peer]
 PublicKey = $s2
 Endpoint = ${srv}:${port}
-AllowedIPs = 0.0.0.0/0, ::/0
+AllowedIPs = ${WG_ALLOWED_IPS}
 $(keepalive_line)
 EOF
     chmod 600 "${WG_CONF_DIR}/${name}.conf" "$keyfile"
@@ -865,10 +869,28 @@ cmd_check(){
             warn "UDP 限速规则缺失（运行 repair 补齐）"; war=$((war+1))
             CHK_LINE WARN "UDP 限速规则缺失（运行 repair 补齐）"
         fi
+        # 看门狗 L1 补规则时用的是自己的 RATE，不是当前 WG_RATE：
+        # 两者不同步时，此刻 iptables 正常，下次自愈却会把旧限速值补回来（12-19 实机反馈的"三处一致"）
+        if [ -f "$WG_WATCHDOG" ]; then
+            local wrate
+            wrate=$(sed -n 's/^RATE=//p' "$WG_WATCHDOG" 2>/dev/null | head -n1 | tr -d "\"'")
+            if [ -n "$wrate" ] && [ "$wrate" != "$WG_RATE" ]; then
+                warn "看门狗限速 RATE=$wrate 与 WG_RATE=$WG_RATE 不一致（运行 repair 重新生成，避免 L1 补回旧值）"
+                war=$((war+1))
+                CHK_LINE WARN "看门狗限速 RATE=$wrate 与 WG_RATE=$WG_RATE 不一致（运行 repair）"
+            fi
+        fi
         # 重启后规则是否还在：只看运行态是不够的
         # Debian 系看 iptables-persistent 落盘；RHEL 系没有这个包，看开机恢复单元
         if [ -f "$WG_RULES" ] && grep -q -- '--hashlimit-name wg-limit' "$WG_RULES" 2>/dev/null; then
-            ok "防火墙规则已持久化（$WG_RULES）"; CHK_LINE OK "防火墙规则已持久化（$WG_RULES）"
+            # 三处一致的最后一处：落盘规则不仅要存在，限速数值也要跟 WG_RATE 一致
+            if grep -q -- "--hashlimit-above ${WG_RATE}/sec" "$WG_RULES" 2>/dev/null; then
+                ok "防火墙规则已持久化（$WG_RULES，限速 ${WG_RATE}/s）"
+                CHK_LINE OK "防火墙规则已持久化（$WG_RULES，限速 ${WG_RATE}/s）"
+            else
+                warn "防火墙落盘规则限速值与 WG_RATE=$WG_RATE 不一致（运行 repair 重写）"; war=$((war+1))
+                CHK_LINE WARN "防火墙落盘规则限速值与 WG_RATE=$WG_RATE 不一致（运行 repair）"
+            fi
         elif [ -f "${WG_SYSTEMD_DIR}/wg-relay-boot.service" ]; then
             ok "防火墙规则由 wg-relay-boot.service 开机恢复（无落盘包亦可）"
             CHK_LINE OK "防火墙规则由 wg-relay-boot.service 开机恢复"
@@ -1298,7 +1320,7 @@ MTU = $WG_MTU
 [Peer]
 PublicKey = $s2
 Endpoint = ${srv}:${port}
-AllowedIPs = 0.0.0.0/0, ::/0
+AllowedIPs = ${WG_ALLOWED_IPS}
 $(keepalive_line)
 EOF
 }
@@ -1563,8 +1585,9 @@ wg-relay (AI-Wireguard) $WG_VERSION build $WG_BUILD — WireGuard 中继标准�
 环境变量（都可选）:
   WG_SERVER_IP=<ip>          指定服务器公网 IP（自动检测失败时用）
   WG_STALL_SEC=180           握手停滞阈值（秒），check 与看门狗共用
-  WG_RATE=1000               UDP 限速（包/秒/单 IP），默认值已高于常见家宽链路
+  WG_RATE=1000               UDP 限速（包/秒/单 IP）；放宽须跑 repair 同步看门狗与落盘规则
   WG_DNS="1.1.1.1, 8.8.8.8"  客户端 DNS
+  WG_ALLOWED_IPS="0.0.0.0/0" 客户端 AllowedIPs；无 IPv6 出口时勿加 ::/0（会黑洞拖慢）
   WG_MTU=1420                隧道 MTU
   WG_SUBNET=10.9.0           内网前缀（改成 10.77.0 之类也安全）
   WG_IF=wg0                  接口名
