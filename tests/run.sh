@@ -324,14 +324,14 @@ seed_server_conf(){   # 一份已存在的服务端配置 + 一个 peer
 [Interface]
 PrivateKey = PRIVserver
 Address = 10.9.0.1/24
-ListenPort = 46515
+ListenPort = 51820
 MTU = 1420
 
 [Peer]
 PublicKey = $cpub
 AllowedIPs = 10.9.0.2/32
 EOF
-    printf '46515' > "${WG_CONF_DIR}/.port"
+    printf '51820' > "${WG_CONF_DIR}/.port"
     printf 'PRIVserver' > "${WG_CONF_DIR}/sprivatekey"
     printf 'PUBserver'  > "${WG_CONF_DIR}/spublickey"
     printf 'PRIVclient' > "${WG_CONF_DIR}/cprivatekey"
@@ -350,7 +350,7 @@ seed_healthy_firewall(){   # 一套完整规则，供看门狗 L1 判定"健康"
     printf 'filter|FORWARD|-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' >> "$IPT_STATE"
     printf 'filter|FORWARD|-i wg0 -j ACCEPT\n' >> "$IPT_STATE"
     printf 'filter|FORWARD|-o wg0 -j ACCEPT\n' >> "$IPT_STATE"
-    printf 'filter|INPUT|-p udp --dport 46515 -m hashlimit --hashlimit-above 1000/sec --hashlimit-burst 2000 --hashlimit-mode srcip --hashlimit-name wg-limit -j DROP\n' >> "$IPT_STATE"
+    printf 'filter|INPUT|-p udp --dport 51820 -m hashlimit --hashlimit-above 1000/sec --hashlimit-burst 2000 --hashlimit-mode srcip --hashlimit-name wg-limit -j DROP\n' >> "$IPT_STATE"
     printf 'nat|POSTROUTING|-s 10.9.0.0/24 -o eth0 -j MASQUERADE\n' >> "$IPT_STATE"
     printf 'FORWARD DROP\n' >> "$IPT_POLICY"
 }
@@ -437,7 +437,7 @@ t_p1_4_repair_makes_client_conf(){
     seed_server_conf
     (cmd_repair) >/dev/null 2>&1
     assert_file "${WG_CONF_DIR}/client.conf" "repair 在全新/半新机器上也要产出 client.conf"
-    assert_contains "$(cat "${WG_CONF_DIR}/client.conf")" "Endpoint = 203.0.113.10:46515" "客户端配置要带正确 Endpoint"
+    assert_contains "$(cat "${WG_CONF_DIR}/client.conf")" "Endpoint = 203.0.113.10:51820" "客户端配置要带正确 Endpoint"
     # 公钥重复必须挡住，而不是让 wg syncconf 报错
     cp "${WG_CONF_DIR}/cprivatekey" "${WG_CONF_DIR}/dup.key"
     local out rc
@@ -530,7 +530,7 @@ t_port_change_cleanup(){
     local rules
     rules=$(cat "$IPT_STATE")
     assert_not_contains "$rules" "--dport 38742" "旧端口规则应被清理"
-    assert_contains "$rules" "--dport 46515" "当前端口规则要在"
+    assert_contains "$rules" "--dport 51820" "当前端口规则要在"
     assert_eq "$(grep -c -- '--hashlimit-name wg-limit' "$IPT_STATE")" "1" "限速规则不能重复"
 }
 
