@@ -320,8 +320,9 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 - **`WG_DNS` "不建议指向隧道内地址"**：现役 `10.9.0.1` + dnsmasq 是实测改善网页首开的选择，默认值不动。
 - **"改 SSH 高位端口 / 加 fail2ban"**：与本项目"不改认证方式、不主动加装安全软件"的边界冲突，
   且仅公钥、fail2ban 在那台机器上已就位。
-- **社区文档里双向 UDP 探测的方法学问题**（服务端 `PONG` 从随机源端口发回，对称 NAT 下会被丢，
-  可能误判"回程不通"）：属于文档表述，不进脚本。
+- **社区文档里双向 UDP 探测的方法学问题**：① 服务端 `PONG` 从随机源端口发回，对称 NAT 下会被丢，可能误判"回程不通"；② `AF_PACKET` 抓包在 netfilter 之前，能抓到入站≠ firewalld 已放行，可能误判"去程到达服务端"；③ §3.4 验收命令里的 `$PORT` 未在段落中定义。属于文档表述，不进脚本。
+- **社区文档 §2 文件足迹里 `/var/log/wg-watchdog-l3.log` 不存在**：L3 观测写同一个 `/var/log/wg-watchdog.log`；§4.4 "卸载后 `iptables -S` 只剩 `-P ACCEPT`"也不准确——脚本只清自己的规则，别家（Tailscale/fail2ban/Docker）规则会保留，这是刻意的安全行为。
+- **两处仍需注意的残留**：① 改端口（`wg0.conf ListenPort` + `repair`）会清旧端口的 iptables 限速规则并自动放行新 firewalld 端口，但**旧端口的 firewalld 永久放行规则不会自动移除**（文档的手工流程同样没删）；② `uninstall --purge` 会 `rm -rf` 整个 `WG_BACKUPS` 目录（默认 `/root/wg-backups`），若往里放过手工备份会一并删除，需自行另存。
 
 **行数**：1991 行（有效代码 1627 / 空行 142 / 注释 222），比 0.3.5 增 168 行。
 `uninstall` 与 firewalld 端口闭环各约 60/30 行，用户组、大小写与确认词约 35 行，其余是测试与文档配套。
