@@ -351,7 +351,10 @@ effective-code soft cap in ROADMAP is raised from 1500 to 1700 with the rational
 Verified with the 86-case mock suite locally and on a Debian 13 (trixie) aarch64
 board (86/86, including the 8-item main menu + user-management submenu), plus a
 live Rocky Linux 8.10 server acceptance: `check` reports
-firewalld port opened, repair exits 0, core functions OK.
+firewalld port opened, repair exits 0, core functions OK. The server acceptance
+used the initial 0.3.6 (85-case suite); the final menu-restructured build
+(8-item main menu + user-management submenu, 86 cases) was accepted locally and
+on the board, with identical relay runtime behavior.
 
 ## What 0.3.5 Fixed
 

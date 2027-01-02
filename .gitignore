@@ -17,3 +17,4 @@ Thumbs.db
 *.swp
 *.tmp
 __pycache__/
+*.miora
