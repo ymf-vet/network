@@ -452,7 +452,8 @@ rule to the test port — the test polluted a production firewall.
 
 Fixed with `hide_has()`: "command does not exist" is now a fact the test declares,
 not an accident of the environment. The suite (60 cases in 0.3.2, 70 since 0.3.5,
-73 after the 12-19 feedback fold-in, 85 since 0.3.6) touches nothing on the host.
+73 after the 12-19 feedback fold-in, 85 in the first 0.3.6 cut and 86 after the
+menu restructure) touches nothing on the host.
 
 ### Diagnostics
 
