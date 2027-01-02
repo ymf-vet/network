@@ -60,7 +60,7 @@ wg-relay menu   interactive menu
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, 1970 lines (1609 code, 141 blank, 220 comment), idempotent |
+| `wg_relay.sh` | All functionality, 1974 lines (1611 code, 141 blank, 222 comment), idempotent |
 | `tests/run.sh` | Reproducible tests, 85 cases, no root and no real iptables needed |
 | `tests/server-selftest.sh` | Server self-test: exercises the batch logic on a real server with temporary configs, auto-restores; run it before generating real configs |
 | `README.md` | Usage guide (Chinese) |
@@ -85,7 +85,8 @@ when the bottleneck is the cross-border link. dnsmasq, BBR, and health_monitor a
 server-side operations and deliberately stay out of the script.
 
 Known limitations:
-- Verified on **Ubuntu 18.04 + legacy iptables**, **Debian 11 + nf_tables**, and
+- Verified on **Ubuntu 18.04 + legacy iptables**, **Debian 11 + nf_tables**,
+  **Debian 13 (trixie) aarch64**, and
   **Rocky Linux 8.4 / RHEL 8 + firewalld** (`hashlimit`, idempotent `-C` checks,
   and `wg syncconf` all behave). RHEL 9 not separately tested (5.14 has WireGuard
   built in, so it should be simpler than 8). Alpine/BusyBox are incompatible
@@ -343,9 +344,11 @@ its "do not use a tunnel-local DNS" note (the live `10.9.0.1` + dnsmasq setup is
 improvement), and its SSH-port/fail2ban hardening advice (outside this project's boundary;
 public-key-only and fail2ban are already in place on that server).
 
-Line count: 1970 lines (1609 code / 141 blank / 220 comment), +147 over 0.3.5; the
+Line count: 1974 lines (1611 code / 141 blank / 222 comment), +151 over 0.3.5; the
 effective-code soft cap in ROADMAP is raised from 1500 to 1700 with the rationale there.
-Verified with the mock suite only (85 cases); not yet uploaded to the live server.
+Verified with the 85-case mock suite locally and on a Debian 13 (trixie) aarch64
+board (85/85), plus a live Rocky Linux 8.10 server acceptance: `check` reports
+firewalld port opened, repair exits 0, core functions OK.
 
 ## What 0.3.5 Fixed
 

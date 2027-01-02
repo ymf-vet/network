@@ -47,6 +47,10 @@ WG_LOGROTATE_DIR="${WG_LOGROTATE_DIR:-/etc/logrotate.d}"
 WG_PROFILE_DIR="${WG_PROFILE_DIR:-/etc/profile.d}"
 WG_DNSMASQ_DIR="${WG_DNSMASQ_DIR:-/etc/dnsmasq.d}"
 WG_MODULES_DIR="${WG_MODULES_DIR:-/etc/modules-load.d}"
+# /proc 回读路径抽成变量（0.3.6 真机验收发现）：写死 /proc 会让 mock 测试读到宿主机的真实内核值，
+# 测试结果依赖"碰巧在什么机器上跑"。测试里把这两个变量指向不存在路径即自声明环境。
+WG_PROC_IP_FORWARD="${WG_PROC_IP_FORWARD:-/proc/sys/net/ipv4/ip_forward}"
+WG_PROC_RP_FILTER="${WG_PROC_RP_FILTER:-/proc/sys/net/ipv4/conf/all/rp_filter}"
 WG_BACKUPS="${WG_BACKUPS:-/root/wg-backups}"
 WG_RULES="${WG_RULES:-/etc/iptables/rules.v4}"
 WG_WATCHDOG="${WG_BIN_DIR}/wg-watchdog.sh"
@@ -241,8 +245,8 @@ ensure_sysctl(){
     fi
     sysctl -qw net.ipv4.ip_forward=1 2>/dev/null || warn "sysctl 写入失败"
     # 落盘成功不等于生效（容器、只读 /proc 都会静默失败）—— 这里是客户端"上不了网"的根因，必须可见
-    if [ -r /proc/sys/net/ipv4/ip_forward ] && [ "$(cat /proc/sys/net/ipv4/ip_forward)" != "1" ]; then
-        die "ip_forward 未生效（当前 $(cat /proc/sys/net/ipv4/ip_forward)），客户端无法出网"
+    if [ -r "$WG_PROC_IP_FORWARD" ] && [ "$(cat "$WG_PROC_IP_FORWARD")" != "1" ]; then
+        die "ip_forward 未生效（当前 $(cat "$WG_PROC_IP_FORWARD")），客户端无法出网"
     fi
 
     # 网络层安全：整份覆盖写，天然幂等
@@ -268,7 +272,7 @@ EOS
     sysctl -qp "$s" 2>/dev/null || true
     # 只落盘不生效，是最容易"看起来 OK 但实际没生效"的一类失败，所以回读 /proc
     local rp=""
-    [ -r /proc/sys/net/ipv4/conf/all/rp_filter ] && rp=$(cat /proc/sys/net/ipv4/conf/all/rp_filter)
+    [ -r "$WG_PROC_RP_FILTER" ] && rp=$(cat "$WG_PROC_RP_FILTER")
     if [ -n "$rp" ] && [ "$rp" != "$WG_RP_FILTER" ]; then
         warn "rp_filter 当前是 $rp（期望 $WG_RP_FILTER）—— 严格模式会丢 WireGuard 回程包"
     elif [ "$WG_RP_FILTER" != "2" ]; then
@@ -947,7 +951,7 @@ cmd_check(){
         fi
         # rp_filter：严格模式会丢 WireGuard 回程包（单机最隐蔽的一类故障）
         local rp=""
-        [ -r /proc/sys/net/ipv4/conf/all/rp_filter ] && rp=$(cat /proc/sys/net/ipv4/conf/all/rp_filter)
+        [ -r "$WG_PROC_RP_FILTER" ] && rp=$(cat "$WG_PROC_RP_FILTER")
         case "$rp" in
             '')   : ;;
             2)    ok "rp_filter=2（松散模式，适合非对称路由）"; CHK_LINE OK "rp_filter=2（松散模式）" ;;

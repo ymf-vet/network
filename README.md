@@ -21,7 +21,7 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，1970 行（有效代码 1609、空行 141、注释 220），幂等 |
+| `wg_relay.sh` | 全部功能，1974 行（有效代码 1611、空行 141、注释 222），幂等 |
 | `tests/run.sh` | 可复现测试，85 个用例，不需要 root、不需要真实 iptables |
 | `tests/server-selftest.sh` | 服务器自检：在真实服务器上走一遍 batch 逻辑（临时配置、自动恢复），全过再批量生成真实配置 |
 | `README.md` | 本文件（怎么用，中文） |
@@ -62,8 +62,8 @@ firewalld 在跑时 `repair` 自动放行中继端口，`check` 未放行直接�
 **0.2 相对 0.1**：部署改为两条路径——推荐服务器直接拉取，另保留"本地能访问 GitHub 但服务器连不上"时的中转方式。
 
 已知限制：
-- 已在 **Ubuntu 18.04 + legacy iptables**、**Debian 11 + nf_tables 后端**、
-  **Rocky Linux 8.4 / RHEL 8 系 + firewalld** 实测通过；**RHEL 9 未单独验证**
+- 已在 **Ubuntu 18.04 + legacy iptables**、**Debian 11 + nf_tables 后端**、**Debian 13 (trixie) aarch64**、
+  **Rocky Linux 8.4/8.10 / RHEL 8 系 + firewalld** 实测通过；**RHEL 9 未单独验证**
   （内核 5.14 内置 WireGuard，理论上比 8 简单）；Alpine/BusyBox 不兼容（用了进程替换、bash 4+、iproute2）
 - shellcheck 已零告警，但属**抑制型基线**：14 条告警逐条就地 `disable` 并附理由，
   表示"全部审过并解释"，不表示代码结构已改善
@@ -321,15 +321,25 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 - **社区文档里双向 UDP 探测的方法学问题**（服务端 `PONG` 从随机源端口发回，对称 NAT 下会被丢，
   可能误判"回程不通"）：属于文档表述，不进脚本。
 
-**行数**：1970 行（有效代码 1609 / 空行 141 / 注释 220），比 0.3.5 增 147 行。
+**行数**：1974 行（有效代码 1611 / 空行 141 / 注释 222），比 0.3.5 增 149 行。
 `uninstall` 与 firewalld 端口闭环各约 60/30 行，用户组、大小写与确认词约 35 行，其余是测试与文档配套。
 ROADMAP 的"有效代码软上限"随之从 1500 调到 1700，理由与"下次再涨先考虑外部脚本"的约束见 ROADMAP。
 
-### 真机验证状态
+### 真机实测（0.3.6 验收，2027-01-02）
 
-0.3.6 的改动只在 mock 套件（85 个用例，全过）里验证过；**尚未上传到实机**。
-下次 `ssh vps113` 时可先跑 `firewall-cmd --list-ports` 对照 `check` 的新判定，
-确认 12-21 重装后的端口是否真的放行过——这是 0.3.6 最值得在真机上核对的一条。
+0.3.6 在两台真机上完成了系统测试与验收（详见下方流程），**全部通过**：
+
+| 机器 | 系统 | 结果 |
+|---|---|---|
+| RackNerd 中继（现役） | Rocky Linux **8.10** + firewalld | `repair` 幂等通过；`check` 新判定生效（`[ OK ] firewalld 已放行 UDP 23891`）；85 用例 mock 套件全过 |
+| OrangePi Zero 3W（a733） | Armbian trixie（**Debian 13**）aarch64，内核 6.6 | 全新机器 `repair` 一次通过（自动补装 qrencode、iptables-persistent）；`check` 0 WARN 0 FAIL；`user add DevBoard`/`rm devboard` 大小写全流程真机验证；`uninstall` 真机验证（备份保留、规则清干净、FORWARD 恢复 ACCEPT、Tailscale 的 ts-forward 链未误伤）；85 用例全过 |
+
+**Debian 13 首次实机验证通过**（此前最新只实测到 Debian 11 / Rocky 8.4）。
+
+验收过程中抓到并修掉一个**测试框架缺陷**：`/proc` 回读路径写死，导致 mock 测试在真实 Linux 上
+读到宿主机的真实内核值（`t_rp_filter_override` 在 rp_filter=2 的真机上误走另一分支，84/85）。
+修法是把回读路径抽成 `WG_PROC_IP_FORWARD` / `WG_PROC_RP_FILTER` 变量，测试里指向不存在路径自声明环境——
+正是 ROADMAP「测试不能依赖环境的偶然事实」这条规则的又一次应验。
 
 ## 0.3.5 修了什么
 

@@ -70,6 +70,10 @@ reset_env(){
     export WG_L3="1"
     export WG_SSH_UNIT="sshd"
     export WG_SSH_PORT="22"
+    # /proc 回读指向不存在路径：测试自声明环境，不读宿主机真实内核值
+    # （真机上 rp_filter/ip_forward 恰好是某个值时，t_rp_filter_override 等用例会误走另一分支）
+    export WG_PROC_IP_FORWARD="$T/proc-ip-forward"
+    export WG_PROC_RP_FILTER="$T/proc-rp-filter"
     unset WG_SSH_WHITELIST 2>/dev/null || true
     unset WG_KEEPALIVE 2>/dev/null || true
     unset WG_UPDATE_SHA256 2>/dev/null || true
