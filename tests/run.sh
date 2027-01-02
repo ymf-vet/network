@@ -528,7 +528,8 @@ t_help_exit_zero(){
 
 t_menu_order(){
     # 菜单曾把 10) 插在 6) 与 7) 之间，显示成 1..6,10,7,8,9,0。
-    # 断言菜单编号严格按 1,2,...,11,0 出现（11 是 0.3.6 加入的卸载入口）。
+    # 0.3.6 起用户管理收成二级菜单（3 号入口），主菜单必须 ≤10 项。
+    # 断言主菜单编号严格按 1,2,...,8,0 出现。
     local out seq line t num
     out=$(printf '0\n' | bash -c 'source "$1" >/dev/null 2>&1; cmd_menu' _ "$SCRIPT" 2>&1)
     seq=""
@@ -538,7 +539,25 @@ t_menu_order(){
         [ -n "$num" ] || continue
         seq="$seq$num "
     done < <(printf '%s\n' "$out")
-    assert_eq "$seq" "1 2 3 4 5 6 7 8 9 10 11 0 " "菜单编号必须按 1..11 顺序，0 收尾"
+    assert_eq "$seq" "1 2 3 4 5 6 7 8 0 " "主菜单编号必须按 1..8 顺序，0 收尾（≤10 项）"
+}
+
+t_menu_users(){
+    # 用户管理二级菜单：主菜单选 3 进入，再选 0 返回、0 退出。
+    # 断言二级菜单列出添加/列出/删除/二维码四项，且返回后能正常退出。
+    local out
+    out=$(printf '3\n0\n0\n' | bash -c 'source "$1" >/dev/null 2>&1; cmd_menu' _ "$SCRIPT" 2>&1)
+    assert_contains "$out" "----- 用户管理 -----" "要有用户管理二级菜单标题"
+    assert_contains "$out" " 1) 添加用户" "二级菜单要有添加用户"
+    assert_contains "$out" " 2) 列出用户" "二级菜单要有列出用户"
+    assert_contains "$out" " 3) 删除用户" "二级菜单要有删除用户"
+    assert_contains "$out" " 4) 显示用户二维码" "二级菜单要有用户二维码"
+    assert_contains "$out" " 0) 返回主菜单" "二级菜单要有返回项"
+    # 管道输入下 read -p 不显示提示符（bash 只在终端输入时显示），改断言主菜单出现两次：
+    # 进入二级菜单前一次、返回后一次
+    local mains
+    mains=$(printf '%s\n' "$out" | grep -c '===== WireGuard 中继管理 =====')
+    assert_eq "$mains" "2" "返回主菜单后主菜单应再次显示（共 2 次）"
 }
 
 t_port_change_cleanup(){
@@ -1648,7 +1667,7 @@ ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_firewalld_opens_port t_check_firewalld_port
      t_uninstall_cleans_up t_uninstall_purge_backups
      t_confirm_yes_variants t_install_uninstall_confirm_short
-     t_upgrade_accepts_short_yes t_cli_case_insensitive)
+     t_upgrade_accepts_short_yes t_cli_case_insensitive t_menu_users)
 
 echo "AI-Wireguard 测试套件  (bash $BASH_VERSION)"
 echo "脚本：$SCRIPT"

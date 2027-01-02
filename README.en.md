@@ -56,12 +56,14 @@ wg-relay menu   interactive menu
 
 ![Interactive menu](images/menu.png)
 
+![User management submenu](images/user-menu.png)
+
 ## Files
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, 1976 lines (1613 code, 141 blank, 222 comment), idempotent |
-| `tests/run.sh` | Reproducible tests, 85 cases, no root and no real iptables needed |
+| `wg_relay.sh` | All functionality, 1991 lines (1627 code, 142 blank, 222 comment), idempotent |
+| `tests/run.sh` | Reproducible tests, 86 cases, no root and no real iptables needed |
 | `tests/server-selftest.sh` | Server self-test: exercises the batch logic on a real server with temporary configs, auto-restores; run it before generating real configs |
 | `README.md` | Usage guide (Chinese) |
 | `README.en.md` | This file (English) |
@@ -344,7 +346,7 @@ its "do not use a tunnel-local DNS" note (the live `10.9.0.1` + dnsmasq setup is
 improvement), and its SSH-port/fail2ban hardening advice (outside this project's boundary;
 public-key-only and fail2ban are already in place on that server).
 
-Line count: 1976 lines (1613 code / 141 blank / 222 comment), +153 over 0.3.5; the
+Line count: 1991 lines (1627 code / 142 blank / 222 comment), +168 over 0.3.5; the
 effective-code soft cap in ROADMAP is raised from 1500 to 1700 with the rationale there.
 Verified with the 85-case mock suite locally and on a Debian 13 (trixie) aarch64
 board (85/85), plus a live Rocky Linux 8.10 server acceptance: `check` reports
@@ -686,7 +688,7 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 85 cases
+bash tests/run.sh          # 86 cases
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
 

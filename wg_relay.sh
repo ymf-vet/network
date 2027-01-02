@@ -1895,39 +1895,54 @@ cmd_upgrade(){
     ok "升级完成：$cur build $curbuild → $new build ${newbuild:-未知}"
 }
 
+menu_users(){
+    while true; do
+        echo
+        echo "----- 用户管理 -----"
+        echo " 1) 添加用户"
+        echo " 2) 列出用户"
+        echo " 3) 删除用户"
+        echo " 4) 显示用户二维码"
+        echo " 0) 返回主菜单"
+        read -r -p "请选择: " n
+        case "$n" in
+            1) read -r -p "用户名: " u; cmd_user_add "$u" ;;
+            2) cmd_user_list ;;
+            3) read -r -p "用户名: " u; cmd_user_rm "$u" ;;
+            4) read -r -p "用户名 [client]: " u; cmd_qr "${u:-client}" ;;
+            0) return 0 ;;
+            *) echo "无效选择" ;;
+        esac
+    done
+}
+
 cmd_menu(){
     while true; do
         echo
         echo "===== WireGuard 中继管理 ====="
         echo " 1) 检查并修复（安全，可反复运行）"
         echo " 2) 重新安装（危险，会换密钥和端口）"
-        echo " 3) 显示客户端二维码"
-        echo " 4) 添加用户"
-        echo " 5) 列出用户"
-        echo " 6) 删除用户"
-        echo " 7) 完整体检（推荐排障第一步）"
-        echo " 8) 查看原始状态"
-        echo " 9) 检查更新（有更新先诊断再升级）"
-        echo "10) 批量生成配置（打包成 zip）"
-        echo "11) 卸载本中继（危险，需输入 YES 确认）"
+        echo " 3) 用户管理（添加 / 列出 / 删除 / 二维码）"
+        echo " 4) 完整体检（推荐排障第一步）"
+        echo " 5) 查看原始状态"
+        echo " 6) 检查更新（有更新先诊断再升级）"
+        echo " 7) 批量生成配置（打包成 zip）"
+        echo " 8) 卸载本中继（危险，需输入 YES 确认）"
         echo " 0) 退出"
         read -r -p "请选择: " n
         case "$n" in
             1) cmd_repair ;;
             2) cmd_install ;;
-            3) read -r -p "用户名 [client]: " u; cmd_qr "${u:-client}" ;;
-            4) read -r -p "用户名: " u; cmd_user_add "$u" ;;
-            5) cmd_user_list ;;
-            6) read -r -p "用户名: " u; cmd_user_rm "$u" ;;
-            7) cmd_check ;;
-            8) status ;;
-            9) cmd_upgrade ask ;;
-            10)
+            3) menu_users ;;
+            4) cmd_check ;;
+            5) status ;;
+            6) cmd_upgrade ask ;;
+            7)
                 local bn bs
                 read -r -p "生成多少个 [100]: " bn
                 read -r -p "起始编号 [100]: " bs
                 cmd_batch "${bn:-100}" "${bs:-100}" ;;
-            11) cmd_uninstall ;;
+            8) cmd_uninstall ;;
             0) exit 0 ;;
             *) echo "无效选择" ;;
         esac
