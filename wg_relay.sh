@@ -16,7 +16,7 @@
 set -uo pipefail
 umask 077
 
-WG_VERSION="0.3.6"
+WG_VERSION="0.3.7"
 # 构建标识：同一个版本号可能改过多次，光看版本号分不清装的是哪个。
 # 用日期，天然单调，可以直接比较大小；`wg-relay version` 会打印出来。
 WG_BUILD="2027-01-02"

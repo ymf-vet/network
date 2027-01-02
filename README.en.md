@@ -1,7 +1,14 @@
 # AI-Wireguard · WireGuard Relay Kit
 
-**Version 0.3.6** · Open source (MIT license, see [LICENSE](LICENSE)).
+**Version 0.3.7** · Open source (MIT license, see [LICENSE](LICENSE)).
 [中文文档](README.md)
+
+What changed in 0.3.7: a full section-by-section re-audit of the community
+install/uninstall/tuning write-up. Two more documentation errata are recorded
+(§6 step 4 still used the pre-0.3.5 handshake criterion, contradicting §5's
+traffic-based L2 rule; §2 omitted `/run/wg-watchdog.l2` and `.l3` state files),
+acceptance records are labelled by OS major version only, and the two remaining
+caveats are documented. Script functionality is unchanged from 0.3.6.
 
 What changed in 0.3.6: three gaps surfaced by a community install/uninstall/tuning
 write-up are now in the code. User management is grouped as `user add / list / rm / qr`
@@ -13,7 +20,7 @@ backup unless `--purge` is given. All user-facing input is now case-insensitive:
 commands, subcommands, flags, and confirmation prompts (`y`/`yes` accepts, `n`/`no`/Enter
 cancels).
 
-What changed in 0.3.5: a static review and a Rocky Linux 8.4 field report are now
+What changed in 0.3.5: a static review and a Rocky Linux 8 field report are now
 in the code. The core fix: the watchdog L2 no longer treats a stale handshake as
 a dead peer — it uses `wg show transfer` rx/tx counters, and only clears an
 endpoint when traffic is static **and** the handshake is stale. An L3 SSH
@@ -22,7 +29,7 @@ whitelisted IP mis-banned by fail2ban). Supply-chain verification
 (`WG_UPDATE_SHA256`), a flock config lock, and several small fixes landed too.
 
 What changed in 0.3.2: two field reports (a Debian 11 test report and a RHEL 8 /
-Rocky 8.4 deployment report) are now in the code instead of living as `sed` edits
+Rocky 8 deployment report) are now in the code instead of living as `sed` edits
 on one server. Two real defects fixed: `rp_filter=1` (strict mode silently drops
 WireGuard return packets as martians) and reliance on `iptables-persistent`
 (nonexistent on RHEL, so rules vanished on reboot → clients lost network).
@@ -72,7 +79,7 @@ wg-relay menu   interactive menu
 
 ## Status & Evolution
 
-**Version 0.3.6** — feature complete, production-ready for a single
+**Version 0.3.7** — feature complete, production-ready for a single
 machine. Open source software does not have to be perfect before release: ship
 what works, state the known limits honestly, and evolve from user feedback.
 
@@ -88,8 +95,8 @@ server-side operations and deliberately stay out of the script.
 
 Known limitations:
 - Verified on **Ubuntu 18.04 + legacy iptables**, **Debian 11 + nf_tables**,
-  **Debian 13 (trixie) aarch64**, and
-  **Rocky Linux 8.4 / RHEL 8 + firewalld** (`hashlimit`, idempotent `-C` checks,
+  **Debian 13 aarch64**, and
+  **Rocky Linux 8 / RHEL 8 + firewalld** (`hashlimit`, idempotent `-C` checks,
   and `wg syncconf` all behave). RHEL 9 not separately tested (5.14 has WireGuard
   built in, so it should be simpler than 8). Alpine/BusyBox are incompatible
   (uses process substitution, bash 4+, iproute2).
@@ -344,21 +351,33 @@ Deliberately not adopted: the write-up's `WG_RATE` advice ("1000–3000 is enoug
 use 10000" — 1000 pps × 1420B ≈ 11 Mbps is exactly the limit that was hit in the field),
 its "do not use a tunnel-local DNS" note (the live `10.9.0.1` + dnsmasq setup is a tested
 improvement), and its SSH-port/fail2ban hardening advice (outside this project's boundary;
-public-key-only and fail2ban are already in place on that server).
+public-key-only and fail2ban are already in place on that environment).
+
+Further documentation errata recorded in 0.3.7: §6 step 4 still stated the
+pre-0.3.5 "handshake within 3 minutes" rule, contradicting §5's traffic-based L2
+liveness; §2's file inventory omitted `/run/wg-watchdog.l2` and
+`/run/wg-watchdog.l3` while listing a non-existent `/var/log/wg-watchdog-l3.log`;
+§3.4 used an undefined `$PORT`; §3.3 and the case study recommended
+`firewall-cmd --reload` (unnecessary since 0.3.6 and it wipes iptables rules);
+§4.4's "only `-P ACCEPT` remains" is inaccurate because other tools' rules are
+preserved; §6 step 5's `AF_PACKET` capture sees ingress before netfilter and its
+`PONG` leaves from a random source port. Two real caveats remain: changing the
+port does not auto-remove the old permanent firewalld port, and
+`uninstall --purge` deletes the entire `WG_BACKUPS` directory.
 
 Line count: 1991 lines (1627 code / 142 blank / 222 comment), +168 over 0.3.5; the
 effective-code soft cap in ROADMAP is raised from 1500 to 1700 with the rationale there.
-Verified with the 86-case mock suite locally and on a Debian 13 (trixie) aarch64
-board (86/86, including the 8-item main menu + user-management submenu), plus a
-live Rocky Linux 8.10 server acceptance: `check` reports
-firewalld port opened, repair exits 0, core functions OK. The server acceptance
-used the initial 0.3.6 (85-case suite); the final menu-restructured build
-(8-item main menu + user-management submenu, 86 cases) was accepted locally and
-on the board, with identical relay runtime behavior.
+Verified with the 86-case mock suite locally and on **Debian 13 aarch64**
+(86/86, including the 8-item main menu + user-management submenu), plus a
+**Rocky Linux 8** acceptance: `check` reports
+firewalld port opened, repair exits 0, core functions OK. The Rocky Linux 8
+acceptance used the initial 0.3.6 (85-case suite); the final menu-restructured
+build (8-item main menu + user-management submenu, 86 cases) was accepted locally
+and on Debian 13, with identical relay runtime behavior.
 
 ## What 0.3.5 Fixed
 
-Sources: a static review and a Rocky Linux 8.4 field report (both from 12-15).
+Sources: a static review and a Rocky Linux 8 field report (both from 12-15).
 The rule is unchanged: a report only counts as fixed once it is in the code.
 
 ### Core defect: L2 treated "stale handshake" as "dead peer"
@@ -403,7 +422,7 @@ shared the same mistake.
 ## What 0.3.2 Fixed
 
 Two field reports are now in the code: the Debian 11 test report (harness defect,
-shellcheck baseline) and the RHEL 8 / Rocky 8.4 deployment report (platform gaps,
+shellcheck baseline) and the RHEL 8 / Rocky 8 deployment report (platform gaps,
 two real defects). The policy here is simple — **a report is only fixed when it is
 in the code**; a `sed` edit on one live box does not count.
 
@@ -707,14 +726,14 @@ accounting). Run it before your first `batch` — see "Generate clients in bulk"
 ### Real-server verification (0.3.5)
 
 Beyond the mock suite, the 0.3.5 candidate was run **read-only** on a real relay box
-(**Rocky Linux 8.4 / RHEL 8 + firewalld**, 1 core / 977M, kernel 4.18), without deploying
+(**Rocky Linux 8 / RHEL 8 + firewalld**, 1 core / 1 GB, kernel 4.18), without deploying
 or touching the live config:
 
 - `bash -n` passes; the script's own `version` prints `0.3.5 (build 2026-12-17)`
 - `check`: 0 FAIL / 2 WARN (same as 0.3.2 — ambient firewalld and one stalled peer)
 - `check --json`: valid JSON, `peers` reports `stalled` correctly
 - `wg show transfer` rx/tx counters and `latest-handshakes` are both readable on this
-  box — the data source L2 traffic-liveness depends on works with RHEL 8.4's `wireguard-tools`
+  box — the data source L2 traffic-liveness depends on works with RHEL 8's `wireguard-tools`
 
 The full `tests/run.sh` suite was **not** run on that server (it is a mock suite, designed
 to run locally), and no `install`/`upgrade` was performed — those change the live

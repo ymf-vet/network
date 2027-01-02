@@ -1,6 +1,6 @@
 # AI-Wireguard · WireGuard 中继标准包
 
-**版本 0.3.6** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
+**版本 0.3.7** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
 
 > **关于归属**：本项目是 ymf-vet 的**基础设施工具**（网络底座），不是喻马分知识系统的一部分。
 > 它本身完全通用，任何人都能用。关系见文末「为什么在 ymf-vet 名下」。
@@ -33,7 +33,7 @@ wg-relay menu  交互菜单
 
 ## 现状与演进
 
-**当前版本 0.3.6** —— 吸收一份外部社区文档（安装/卸载/优化建议）后的三个收口：
+**当前版本 0.3.7** —— 0.3.6 吸收社区文档后的完整复核与文档对齐：
 用户管理收成 `user add / list / rm / qr` 一组，**用户名不区分大小写**；
 firewalld 在跑时 `repair` 自动放行中继端口，`check` 未放行直接判 FAIL；
 新增 `uninstall` 子命令（先备份、只删本脚本加的规则、默认保留备份）。交互菜单重构：用户管理（添加/列出/删除/二维码）收进二级菜单，主菜单收成 8 项，卸载以 8 号项入菜单。
@@ -42,7 +42,7 @@ firewalld 在跑时 `repair` 自动放行中继端口，`check` 未放行直接�
 **0.3.6 修了什么**：一句话概括是"**社区文档里属于脚本空白点的进代码，属于环境取舍的留在文档**"。
 明细见下方「0.3.6 修了什么」。
 
-**0.3.5** —— 在 0.3.2 基础上消化了一份静态审阅和一份 Rocky Linux 8.4 实机报告：
+**0.3.5** —— 在 0.3.2 基础上消化了一份静态审阅和一份 Rocky Linux 8 实机报告：
 把"握手陈旧≠掉线"的看门狗判活缺陷修进代码，加入 L3 SSH 控制面观测，
 并补上供应链校验、并发锁与文档/小 bug 修复。
 
@@ -64,8 +64,8 @@ firewalld 在跑时 `repair` 自动放行中继端口，`check` 未放行直接�
 **0.2 相对 0.1**：部署改为两条路径——推荐服务器直接拉取，另保留"本地能访问 GitHub 但服务器连不上"时的中转方式。
 
 已知限制：
-- 已在 **Ubuntu 18.04 + legacy iptables**、**Debian 11 + nf_tables 后端**、**Debian 13 (trixie) aarch64**、
-  **Rocky Linux 8.4/8.10 / RHEL 8 系 + firewalld** 实测通过；**RHEL 9 未单独验证**
+- 已在 **Ubuntu 18.04 + legacy iptables**、**Debian 11 + nf_tables 后端**、**Debian 13 aarch64**、
+  **Rocky Linux 8 / RHEL 8 系 + firewalld** 实测通过；**RHEL 9 未单独验证**
   （内核 5.14 内置 WireGuard，理论上比 8 简单）；Alpine/BusyBox 不兼容（用了进程替换、bash 4+、iproute2）
 - shellcheck 已零告警，但属**抑制型基线**：14 条告警逐条就地 `disable` 并附理由，
   表示"全部审过并解释"，不表示代码结构已改善
@@ -160,7 +160,7 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | `wg-relay batch N [起始] [前缀]` | 自定义数量与编号，如 `batch 30 200` → `client200`~`client229`；前缀同样不区分大小写 |
 | `wg-relay status` | 原始输出（wg show + iptables + 持久化状态） |
 | `wg-relay help` | 用法与环境变量一览 |
-| `wg-relay version` | 显示版本号**和构建标识**（`0.3.6 (build 2027-01-02)`） |
+| `wg-relay version` | 显示版本号**和构建标识**（`0.3.7 (build 2027-01-02)`） |
 | `wg-relay watchdog` | 重装/重启看门狗 |
 | `wg-relay menu` | 交互菜单 |
 
@@ -299,6 +299,15 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 
 **自愈不动的东西**：密钥、端口、客户端配置。反复跑 `repair` 不会让你手机上的配置失效。
 
+## 0.3.7 修了什么
+
+对社区文档《wg-relay 安装 / 卸载 / 优化建议》做了逐节、逐条、逐路径的复核，把上一版漏记的勘误与两处真实残留写进文档，并把实测记录统一按**操作系统主版本号**标注（不写具体设备名）。脚本功能与 0.3.6 一致，仅版本号升到 0.3.7。
+
+- **§6 步骤 4 判据矛盾**：文档写 "`latest handshake` 在 3 分钟内 → 正常"，与它自己 §5 的「L2 流量判活，握手陈旧 ≠ 掉线」冲突。0.3.5 起真实判据是「流量计数在涨即活跃，哪怕握手很旧」，只有「计数不动 + 握手陈旧」才判停滞。
+- **§2 文件足迹漏列**：`/run/wg-watchdog.l2`、`/run/wg-watchdog.l3`（L2/L3 状态基线）实际存在，`uninstall` 会一并清理；同时 `/var/log/wg-watchdog-l3.log` 并不存在，L3 观测写同一个 `/var/log/wg-watchdog.log`。
+- **其余勘误汇总**：见下方「0.3.6 修了什么」的未采纳与残留部分——§4.2 顺序 bug / 误删备份 / `iptables -F`、§3.4 `$PORT` 未定义、§3.3 与附录 T+1 的 `firewall-cmd --reload` 在 0.3.6 起既多余又会清空 iptables、§4.4 "`iptables -S` 只剩 `-P ACCEPT`" 不成立、§6 步骤 5 的 `AF_PACKET` 抓包在 netfilter 之前且 `PONG` 从随机源端口回发。
+- **两处仍需注意的残留**：换端口后旧 firewalld 永久放行规则不自动移除；`uninstall --purge` 会删整个 `WG_BACKUPS` 目录。
+
 ## 0.3.6 修了什么
 
 来源是一份外部社区文档《wg-relay 安装 / 卸载 / 优化建议》（2027-01，基于 0.3.5 build 2026-12-26）。
@@ -321,33 +330,33 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 - **"改 SSH 高位端口 / 加 fail2ban"**：与本项目"不改认证方式、不主动加装安全软件"的边界冲突，
   且仅公钥、fail2ban 在那台机器上已就位。
 - **社区文档里双向 UDP 探测的方法学问题**：① 服务端 `PONG` 从随机源端口发回，对称 NAT 下会被丢，可能误判"回程不通"；② `AF_PACKET` 抓包在 netfilter 之前，能抓到入站≠ firewalld 已放行，可能误判"去程到达服务端"；③ §3.4 验收命令里的 `$PORT` 未在段落中定义。属于文档表述，不进脚本。
-- **社区文档 §2 文件足迹里 `/var/log/wg-watchdog-l3.log` 不存在**：L3 观测写同一个 `/var/log/wg-watchdog.log`；§4.4 "卸载后 `iptables -S` 只剩 `-P ACCEPT`"也不准确——脚本只清自己的规则，别家（Tailscale/fail2ban/Docker）规则会保留，这是刻意的安全行为。
+- **社区文档 §2 文件足迹里 `/var/log/wg-watchdog-l3.log` 不存在**：L3 观测写同一个 `/var/log/wg-watchdog.log`；§4.4 "卸载后 `iptables -S` 只剩 `-P ACCEPT`"也不准确——脚本只清自己的规则，别家（其他 VPN / fail2ban / 容器等）规则会保留，这是刻意的安全行为。
 - **两处仍需注意的残留**：① 改端口（`wg0.conf ListenPort` + `repair`）会清旧端口的 iptables 限速规则并自动放行新 firewalld 端口，但**旧端口的 firewalld 永久放行规则不会自动移除**（文档的手工流程同样没删）；② `uninstall --purge` 会 `rm -rf` 整个 `WG_BACKUPS` 目录（默认 `/root/wg-backups`），若往里放过手工备份会一并删除，需自行另存。
 
 **行数**：1991 行（有效代码 1627 / 空行 142 / 注释 222），比 0.3.5 增 168 行。
 `uninstall` 与 firewalld 端口闭环各约 60/30 行，用户组、大小写与确认词约 35 行，其余是测试与文档配套。
 ROADMAP 的"有效代码软上限"随之从 1500 调到 1700，理由与"下次再涨先考虑外部脚本"的约束见 ROADMAP。
 
-### 真机实测（0.3.6 验收，2027-01-02）
+### 实测验收（0.3.6 / 0.3.7，2027-01-02）
 
-0.3.6 在两台真机上完成了系统测试与验收（详见下方流程），**全部通过**：
+0.3.6 起在系统测试与实机验收中完成验证（详见下方流程），**全部通过**；只按操作系统主版本号标注：
 
-| 机器 | 系统 | 结果 |
-|---|---|---|
-| 公网 VPS 中继（重装后） | Rocky Linux **8.10** + firewalld | `repair` 幂等通过；`check` 新判定生效（firewalld 放行中继 UDP 端口判 **OK**）；85 用例 mock 套件全过 |
-| OrangePi Zero 3W 开发板 | Armbian trixie（**Debian 13**）aarch64，内核 6.6 | 全新机器 `repair` 一次通过（自动补装 qrencode、iptables-persistent）；`check` 0 WARN 0 FAIL；`user add DevBoard`/`rm devboard` 大小写全流程真机验证；`uninstall` 真机验证（备份保留、规则清干净、FORWARD 恢复 ACCEPT、Tailscale 的 ts-forward 链未误伤）；最终版（主菜单 8 项 + 用户管理二级菜单）菜单内增删改查码真机通过，**86 用例全过** |
+| 操作系统 | 结果 |
+|---|---|
+| Rocky Linux 8 + firewalld | `repair` 幂等通过；`check` 新判定生效（firewalld 放行中继 UDP 端口判 **OK**）；85 用例 mock 套件全过 |
+| Debian 13 aarch64 | `repair` 一次通过（自动补装 qrencode、iptables-persistent）；`check` 0 WARN 0 FAIL；`user add`/`rm` 大小写全流程验证；`uninstall` 验证（备份保留、规则清干净、FORWARD 恢复 ACCEPT、未误伤其他防火墙链）；最终版（主菜单 8 项 + 用户管理二级菜单）菜单内增删改查码通过，**86 用例全过** |
 
-**Debian 13 首次实机验证通过**（此前最新只实测到 Debian 11 / Rocky 8.4）。
-服务器一行记录的是 0.3.6 首版部署时的 85 用例验收；随后加入交互菜单重构（主菜单 8 项 + 用户管理二级菜单、第 86 个用例）的最终版已在本地与开发板 86/86 验收，服务器上仍是菜单重构前的 0.3.6（仅菜单入口差异，中继运行行为一致）。
+**Debian 13 首次实机验证通过**（此前最新只实测到 Debian 11 / Rocky Linux 8）。
+Rocky Linux 8 一行记录的是 0.3.6 首版部署时的 85 用例验收；随后加入交互菜单重构（主菜单 8 项 + 用户管理二级菜单、第 86 个用例）的最终版已在本地与 Debian 13 上 86/86 验收，Rocky Linux 8 上仍是菜单重构前的 0.3.6（仅菜单入口差异，中继运行行为一致）。
 
 验收过程中抓到并修掉一个**测试框架缺陷**：`/proc` 回读路径写死，导致 mock 测试在真实 Linux 上
-读到宿主机的真实内核值（`t_rp_filter_override` 在 rp_filter=2 的真机上误走另一分支，84/85）。
+读到宿主机的真实内核值（`t_rp_filter_override` 在 rp_filter=2 的环境上误走另一分支，84/85）。
 修法是把回读路径抽成 `WG_PROC_IP_FORWARD` / `WG_PROC_RP_FILTER` 变量，测试里指向不存在路径自声明环境——
 正是 ROADMAP「测试不能依赖环境的偶然事实」这条规则的又一次应验。
 
 ## 0.3.5 修了什么
 
-来源是 12-15 的两份材料：一份静态审阅和一份 Rocky Linux 8.4 实机报告。
+来源是 12-15 的两份材料：一份静态审阅和一份 Rocky Linux 8 实机报告。
 0.3.5 的原则不变：**报告只有回到代码里才算修掉**。
 
 ### 核心缺陷：L2 把"握手旧"当成了"掉线"
@@ -386,7 +395,7 @@ ROADMAP 的"有效代码软上限"随之从 1500 调到 1700，理由与"下次�
 ## 0.3.2 修了什么
 
 来源是两份实测报告：12-13 的 Debian 11 测试报告（框架缺陷 + shellcheck），
-和同日 19:34 的 RHEL 8 / Rocky 8.4 部署报告（平台差异 + 两个脚本缺陷）。
+和同日 19:34 的 RHEL 8 / Rocky 8 部署报告（平台差异 + 两个脚本缺陷）。
 0.3.2 的取舍是——**报告只有在代码里才算修掉**，留在服务器上用 `sed` 改的那一份不算。
 
 ### 两个真缺陷（与发行版无关）
@@ -413,7 +422,7 @@ ROADMAP 的"有效代码软上限"随之从 1500 调到 1700，理由与"下次�
 **真实 iptables** 并把系统 INPUT 限速规则改成测试端口，也就是**测试污染了生产防火墙**。
 
 修法是 `hide_has()`：让"命令不存在"成为测试自己声明的事实，而不是环境偶然。
-这批用例（0.3.2 时 60 个，0.3.5 起 70 个，12-19 反馈回流后 73 个，0.3.6 起 85 个）在任何机器上跑都不会碰真实系统。
+这批用例（0.3.2 时 60 个，0.3.5 起 70 个，12-19 反馈回流后 73 个，0.3.6 起 85 个，0.3.7 起 86 个）在任何机器上跑都不会碰真实系统。
 
 ### 体检增强
 
@@ -530,7 +539,7 @@ tail -20 /var/log/wg-watchdog.log
 
 ## 速度与稳定性的诚实说明
 
-实测口径：中国电信家宽 → 美东落地，WireGuard 隧道，服务端 1 核 977M。
+实测口径：中国电信家宽 → 美东落地，WireGuard 隧道，服务端 1 核 1 GB。
 
 | 指标 | 实测 |
 |---|---|
@@ -703,14 +712,14 @@ Linux 上几秒跑完；Windows 的 Git Bash 里会因为每次进程创建都�
 
 ### 真实服务器实测（0.3.5）
 
-mock 之外，0.3.5 候选脚本在一台 **Rocky Linux 8.4 / RHEL 8 系 + firewalld** 的真实中继机
-（1 核 977M，内核 4.18，libc/kmod 路径）上以**只读方式**跑过一遍，不部署、不改线上配置：
+mock 之外，0.3.5 候选脚本在一台 **Rocky Linux 8 / RHEL 8 系 + firewalld** 的真实中继机
+（1 核 1 GB，内核 4.18，libc/kmod 路径）上以**只读方式**跑过一遍，不部署、不改线上配置：
 
 - `bash -n` 语法通过；脚本内 `version` 打印 `0.3.5 (build 2026-12-17)`
 - `check`：0 FAIL / 2 WARN（与 0.3.2 一致，WARN 是 ambient 的 firewalld 与一个停滞 peer）
 - `check --json`：输出合法 JSON，`peers` 字段正确给出 `stalled` 状态
 - `wg show transfer` 的 rx/tx 计数与 `latest-handshakes` 的握手时间在这台机器上都能读到，
-  L2 流量判活依赖的数据源在 RHEL 8.4 的 `wireguard-tools` 上可用
+  L2 流量判活依赖的数据源在 RHEL 8 的 `wireguard-tools` 上可用
 
 **没有**在这台服务器上跑完整套 `tests/run.sh`（它是 mock 测试，本就设计为在本地跑），
 也**没有**做 `install` / `upgrade` 这类会改动线上接口的动作——那是对现有客户端的破坏性变更，
