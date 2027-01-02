@@ -1,7 +1,15 @@
 # AI-Wireguard · WireGuard Relay Kit
 
-**Version 0.3.5** · Open source (MIT license, see [LICENSE](LICENSE)).
+**Version 0.3.6** · Open source (MIT license, see [LICENSE](LICENSE)).
 [中文文档](README.md)
+
+What changed in 0.3.6: three gaps surfaced by a community install/uninstall/tuning
+write-up are now in the code. User management is grouped as `user add / list / rm / qr`
+and **usernames are case-insensitive** (stored lowercase; existing mixed-case users
+still resolve). When firewalld is active, `repair`/`install` now open the relay UDP port
+(runtime + permanent) and `check` reports a closed port as **FAIL**. A new `uninstall`
+subcommand backs up first, removes only the rules this script added, and keeps the
+backup unless `--purge` is given.
 
 What changed in 0.3.5: a static review and a Rocky Linux 8.4 field report are now
 in the code. The core fix: the watchdog L2 no longer treats a stale handshake as
@@ -50,8 +58,8 @@ wg-relay menu   interactive menu
 
 | File | Purpose |
 |---|---|
-| `wg_relay.sh` | All functionality, 1823 lines (1483 code, 135 blank, 205 comment), idempotent |
-| `tests/run.sh` | Reproducible tests, 73 cases, no root and no real iptables needed |
+| `wg_relay.sh` | All functionality, 1963 lines (1605 code, 140 blank, 218 comment), idempotent |
+| `tests/run.sh` | Reproducible tests, 81 cases, no root and no real iptables needed |
 | `tests/server-selftest.sh` | Server self-test: exercises the batch logic on a real server with temporary configs, auto-restores; run it before generating real configs |
 | `README.md` | Usage guide (Chinese) |
 | `README.en.md` | This file (English) |
@@ -60,7 +68,7 @@ wg-relay menu   interactive menu
 
 ## Status & Evolution
 
-**Version 0.3.5** — feature complete, production-ready for a single
+**Version 0.3.6** — feature complete, production-ready for a single
 machine. Open source software does not have to be perfect before release: ship
 what works, state the known limits honestly, and evolve from user feedback.
 
@@ -163,15 +171,20 @@ produces a `client.conf` you can import right away.
 | `wg-relay upgrade` | **Self-upgrade.** Diagnoses the environment first; upgrades only when healthy, otherwise touches nothing |
 | `wg-relay upgrade --check` | Check only; exit code 10 when an update is available |
 | `wg-relay install` | Reinstall. **Rotates keys and port**, requires typing YES |
-| `wg-relay add NAME` | Add a client, auto-assign IP, print config and QR code |
-| `wg-relay rm NAME` | Remove a client |
-| `wg-relay list` | List all clients + online peers |
-| `wg-relay qr NAME` | Show a client's QR code |
+| `wg-relay uninstall` | Uninstall. Requires YES; backs up first, removes only this script's firewall rules, **keeps the backup** unless `--purge` is given |
+| `wg-relay uninstall --purge` | Same, and also deletes the backup directory |
+| `wg-relay user add NAME` | Add a client, auto-assign IP, print config and QR code. **Case-insensitive**, stored lowercase |
+| `wg-relay user list` | List all clients + online peers |
+| `wg-relay user rm NAME` | Remove a client (case-insensitive: `user rm PHONE` removes `phone`) |
+| `wg-relay user qr NAME` | Show a client's QR code |
 | `wg-relay status` | Raw output (`wg show` + iptables + persistence) |
 | `wg-relay help` | Usage and environment variables |
-| `wg-relay version` | Version **and build stamp** (`0.3 (build 2026-12-12)`) |
+| `wg-relay version` | Version **and build stamp** (`0.3.6 (build 2027-01-02)`) |
 | `wg-relay watchdog` | Reinstall/restart the watchdog |
 | `wg-relay menu` | Interactive menu |
+
+> Since 0.3.6 user management lives under `user`: `user add` / `user list` / `user rm` /
+> `user qr`. The old top-level `add` / `list` / `rm` / `qr` still work as aliases.
 
 `status` shows the raw state (redacted example below) — keys, port, and internal
 addresses are hidden, while the field structure and permissions remain readable
@@ -305,6 +318,28 @@ changes to the script no longer pass through your confirmation.
 **What self-healing never touches**: keys, port, client configs. Rerunning
 `repair` will not invalidate the config on your phone.
 
+## What 0.3.6 Changed
+
+Source: a community write-up on installing, uninstalling, and tuning wg-relay
+(2027-01, against 0.3.5 build 2026-12-26). Same rule as before: **what is a gap in
+the script goes into code; what is an environment trade-off stays in docs**.
+
+| Item | Before | Now |
+|---|---|---|
+| firewalld port was a blind spot | The script only wrote iptables. With firewalld active and the port not opened, `check` looked green while clients could not get a single packet in | `repair`/`install` auto-run `--add-port` (runtime + `--permanent`, idempotent) when firewalld is active; `check` reports a closed port as **FAIL** and points to `repair`, open port as OK; the "reload wipes iptables" WARN stays |
+| User commands scattered + case-sensitive | `add`/`list`/`rm`/`qr` were top-level; `Phone` and `phone` created two users (and collided on case-insensitive filesystems) | Grouped as `user add / list / rm / qr` (old commands remain as aliases). **Usernames are case-insensitive**: new users are stored lowercase; lookup/remove/QR ignore case and still resolve legacy mixed-case files (`Phone.conf` can be removed with `user rm phone`). `batch` prefixes are normalized and charset-validated too |
+| No uninstall subcommand | Manual cleanup per the community checklist — which reads the port after deleting `/etc/wireguard`, runs `rm -rf /root/wg-backups`, and `iptables -F` | New `wg-relay uninstall`: captures the port first, backs up, stops/removes units and files, deletes only this script's iptables rules and restores `FORWARD ACCEPT`, removes the firewalld port, **keeps the backup by default** (`--purge` deletes it), does not auto-remove packages |
+
+Deliberately not adopted: the write-up's `WG_RATE` advice ("1000–3000 is enough, do not
+use 10000" — 1000 pps × 1420B ≈ 11 Mbps is exactly the limit that was hit in the field),
+its "do not use a tunnel-local DNS" note (the live `10.9.0.1` + dnsmasq setup is a tested
+improvement), and its SSH-port/fail2ban hardening advice (outside this project's boundary;
+public-key-only and fail2ban are already in place on that server).
+
+Line count: 1963 lines (1605 code / 140 blank / 218 comment), +140 over 0.3.5; the
+effective-code soft cap in ROADMAP is raised from 1500 to 1700 with the rationale there.
+Verified with the mock suite only (81 cases); not yet uploaded to the live server.
+
 ## What 0.3.5 Fixed
 
 Sources: a static review and a Rocky Linux 8.4 field report (both from 12-15).
@@ -382,7 +417,7 @@ rule to the test port — the test polluted a production firewall.
 
 Fixed with `hide_has()`: "command does not exist" is now a fact the test declares,
 not an accident of the environment. The suite (60 cases in 0.3.2, 70 since 0.3.5,
-73 after the 12-19 feedback fold-in) touches nothing on the host.
+73 after the 12-19 feedback fold-in, 81 since 0.3.6) touches nothing on the host.
 
 ### Diagnostics
 
@@ -641,7 +676,7 @@ succeed — the script cannot do that part for you.
 ## Tests
 
 ```bash
-bash tests/run.sh          # 73 cases
+bash tests/run.sh          # 81 cases
 bash tests/run.sh P1       # only cases whose name contains P1
 ```
 

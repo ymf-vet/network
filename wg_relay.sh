@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # AI-Wireguard — WireGuard 中继标准包，单文件自足，幂等
-# 版本：0.3.5  build 2026-12-26（开源，MIT 许可；详见 LICENSE）
-# 子命令：repair 修复 / install 重装 / upgrade 自升级 / add·batch·rm·qr·list 用户管理
+# 版本：0.3.6  build 2027-01-02（开源，MIT 许可；详见 LICENSE）
+# 子命令：repair 修复 / install 重装 / uninstall 卸载 / upgrade 自升级
+#         user add·list·rm·qr 用户管理（add·list·rm·qr 为兼容别名）/ batch 批量生成
 #         check [--json] 体检 / status 原始状态 / watchdog 看门狗 / help 帮助 / menu 菜单
 # 看门狗三层：L1 接口与防火墙自愈；L2 peer 流量判活（握手陈旧≠掉线）；L3 SSH 控制面只读观测
-# 用法：wg_relay.sh [repair|install|upgrade [--check|--yes]|add NAME|batch [N] [起]|rm NAME|qr NAME|list|check [--json]|status|watchdog|help|menu]
+# 用法：wg_relay.sh [repair|install|uninstall [--purge]|upgrade [--check|--yes]|user <add|list|rm|qr>|batch [N] [起]|check [--json]|status|watchdog|help|menu]
 # 环境变量：WG_SERVER_IP 公网 IP / WG_STALL_SEC 停滞阈值(180) / WG_RATE 限速包速率(1000)
 #           WG_DNS 客户端 DNS / WG_ALLOWED_IPS 客户端路由(0.0.0.0/0) / WG_MTU 隧道 MTU(1420)
 #           WG_SUBNET / WG_IF / WG_CONF_DIR
@@ -15,10 +16,10 @@
 set -uo pipefail
 umask 077
 
-WG_VERSION="0.3.5"
+WG_VERSION="0.3.6"
 # 构建标识：同一个版本号可能改过多次，光看版本号分不清装的是哪个。
 # 用日期，天然单调，可以直接比较大小；`wg-relay version` 会打印出来。
-WG_BUILD="2026-12-26"
+WG_BUILD="2027-01-02"
 
 WG_CONF_DIR="${WG_CONF_DIR:-/etc/wireguard}"
 WG_IF="${WG_IF:-wg0}"
@@ -43,6 +44,9 @@ WG_SYSTEMD_DIR="${WG_SYSTEMD_DIR:-/etc/systemd/system}"
 WG_SYSCTL_DIR="${WG_SYSCTL_DIR:-/etc/sysctl.d}"
 WG_LOG_DIR="${WG_LOG_DIR:-/var/log}"
 WG_LOGROTATE_DIR="${WG_LOGROTATE_DIR:-/etc/logrotate.d}"
+WG_PROFILE_DIR="${WG_PROFILE_DIR:-/etc/profile.d}"
+WG_DNSMASQ_DIR="${WG_DNSMASQ_DIR:-/etc/dnsmasq.d}"
+WG_MODULES_DIR="${WG_MODULES_DIR:-/etc/modules-load.d}"
 WG_BACKUPS="${WG_BACKUPS:-/root/wg-backups}"
 WG_RULES="${WG_RULES:-/etc/iptables/rules.v4}"
 WG_WATCHDOG="${WG_BIN_DIR}/wg-watchdog.sh"
@@ -85,6 +89,22 @@ has(){ command -v "$1" >/dev/null 2>&1; }
 need_root(){ [ "$(id -u)" -eq 0 ] || die "请用 root 运行"; }
 # 客户端配置里的保活行：WG_KEEPALIVE=0 时输出空行（不写该字段）
 keepalive_line(){ [ "$WG_KEEPALIVE" -gt 0 ] && printf 'PersistentKeepalive = %s' "$WG_KEEPALIVE"; }
+
+# 用户名不区分大小写：新用户统一按小写保存；查找已有用户时忽略大小写，
+# 以兼容升级前用大写建的老用户（Phone.conf 也能被 user rm PHONE 找到）。
+norm_user(){ printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+resolve_user(){   # $1=用户名（任意大小写）；输出磁盘上的实际名字，找不到返回 1
+    local want f base
+    want=$(norm_user "$1")
+    [ -f "${WG_CONF_DIR}/${want}.conf" ] && { printf '%s' "$want"; return 0; }
+    for f in "$WG_CONF_DIR"/*.conf; do
+        [ -f "$f" ] || continue
+        base=$(basename "$f" .conf)
+        [ "$base" = "wg0" ] && continue
+        [ "$(norm_user "$base")" = "$want" ] && { printf '%s' "$base"; return 0; }
+    done
+    return 1
+}
 
 # 配置并发锁：add/batch/rm 都会改 wg0.conf，避免两人同时写互相覆盖。
 # 没有 flock 的环境（如 Git Bash）静默跳过，不阻断正常使用。
@@ -130,6 +150,23 @@ default_iface(){
     local e
     e=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
     [ -n "$e" ] && echo "$e" || echo "eth0"
+}
+
+# firewalld 的 INPUT 链优先于脚本写的 iptables 规则：端口没在 firewalld 里放行，
+# 服务端看起来一切正常，客户端握手包却一个都进不来（外部社区文档反馈的空白点）。
+firewalld_active(){ has firewall-cmd && [ "$(systemctl is-active firewalld 2>/dev/null)" = "active" ]; }
+firewalld_open(){   # $1=端口；已在 firewalld 放行则无事发生；返回 1 表示没放行成功
+    local port="$1"
+    firewalld_active || return 0
+    firewall-cmd --query-port="${port}/udp" >/dev/null 2>&1 && return 0
+    if firewall-cmd --add-port="${port}/udp" >/dev/null 2>&1 \
+        && firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1; then
+        ok "firewalld 已放行 UDP ${port}（运行时 + 永久）"
+        return 0
+    fi
+    warn "firewalld 放行 UDP ${port} 失败，客户端握手包会进不来。手工执行："
+    warn "  firewall-cmd --permanent --add-port=${port}/udp && firewall-cmd --reload && wg-relay repair"
+    return 1
 }
 
 server_ip(){
@@ -376,6 +413,8 @@ ensure_firewall(){
     ipt_has INPUT "--dport $port .*--hashlimit-name wg-limit" \
         || die "限速规则未生效（检查 iptables 后端）"
     ok "转发/NAT 规则已就位（$eth）；FORWARD 默认 DROP；UDP $port 限速 ${WG_RATE}/s"
+    # firewalld 在跑就顺手把端口放行掉；失败只 warn（check 会把它标成 FAIL）
+    firewalld_open "$port" || true
 }
 
 install_boot_unit(){
@@ -768,7 +807,7 @@ ensure_kmod(){
 
 flush_kmod_persist(){
     # 模块能加载还不够，重启后得自动加载，否则 wg0 起不来（实测坑之一）
-    local f="/etc/modules-load.d/wireguard.conf"
+    local f="${WG_MODULES_DIR}/wireguard.conf"
     [ -f "$f" ] && grep -qx 'wireguard' "$f" && return 0
     mkdir -p "$(dirname "$f")" 2>/dev/null || return 0
     echo wireguard > "$f" 2>/dev/null || warn "无法写入 $f（重启后模块不会自动加载）"
@@ -939,14 +978,18 @@ cmd_check(){
             CHK_LINE WARN "缺少 wg-relay-boot.service（运行 repair 生成）"
         fi
     fi
-    # firewalld 冲突：reload 会清空脚本写的 iptables 规则，这是 RHEL 系最危险的行为
-    if has firewall-cmd; then
-        if [ "$(systemctl is-active firewalld 2>/dev/null)" = "active" ]; then
-            warn "firewalld 在运行：执行 firewall-cmd --reload 会清空本脚本的 iptables 规则（NAT/FORWARD）"
-            warn "  需要 reload 时紧跟一条 wg-relay repair；看门狗最长 2 分钟内也会自动补齐"
-            war=$((war+1))
-            CHK_LINE WARN "firewalld 在运行，reload 会清空 iptables 规则（reload 后紧跟 repair）"
+    # firewalld：端口没放行 = 客户端一个包都进不来（FAIL）；reload 会清空脚本写的 iptables 规则（WARN）
+    if firewalld_active; then
+        if firewall-cmd --query-port="${port}/udp" >/dev/null 2>&1; then
+            ok "firewalld 已放行 UDP ${port}"; CHK_LINE OK "firewalld 已放行 UDP ${port}"
+        else
+            echo "[FAIL] firewalld 未放行 UDP ${port} —— 客户端握手包进不来（运行 repair 自动放行）"; fail=$((fail+1))
+            CHK_LINE FAIL "firewalld 未放行 UDP ${port}（运行 repair 自动放行）"
         fi
+        warn "firewalld 在运行：执行 firewall-cmd --reload 会清空本脚本的 iptables 规则（NAT/FORWARD）"
+        warn "  需要 reload 时紧跟一条 wg-relay repair；看门狗最长 2 分钟内也会自动补齐"
+        war=$((war+1))
+        CHK_LINE WARN "firewalld 在运行，reload 会清空 iptables 规则（reload 后紧跟 repair）"
     fi
 
     # --- 4. Peer 会话（重点）---
@@ -1046,14 +1089,14 @@ cmd_check(){
         if [ -n "$cpk" ] && grep -q "PublicKey = $cpk" "$WG_CONF" 2>/dev/null; then
             ok "客户端配置有效（${WG_CONF_DIR}/client.conf）"; CHK_LINE OK "客户端配置有效"
         else
-            warn "client.conf 存在，但服务端没有对应 peer —— 这份配置连不上（用 add 新建客户端）"; war=$((war+1))
-            CHK_LINE WARN "client.conf 存在但服务端没有对应 peer（用 add 新建）"
+            warn "client.conf 存在，但服务端没有对应 peer —— 这份配置连不上（用 user add 新建客户端）"; war=$((war+1))
+            CHK_LINE WARN "client.conf 存在但服务端没有对应 peer（用 user add 新建）"
         fi
     elif [ "${nconf:-0}" -gt 0 ]; then
         ok "客户端配置 ${nconf} 份（没有默认 client.conf，正常）"; CHK_LINE OK "客户端配置 ${nconf} 份"
     else
-        warn "没有任何客户端配置，无法给客户端导入（运行 repair 或 add <名字>）"; war=$((war+1))
-        CHK_LINE WARN "没有任何客户端配置（运行 repair 或 add <名字>）"
+        warn "没有任何客户端配置，无法给客户端导入（运行 repair 或 user add <名字>）"; war=$((war+1))
+        CHK_LINE WARN "没有任何客户端配置（运行 repair 或 user add <名字>）"
     fi
 
     # --- 6. 系统资源 ---
@@ -1125,7 +1168,7 @@ cmd_repair(){
             info "已生成 ${WG_CONF_DIR}/client.conf"
         else
             warn "默认客户端密钥不在 wg0.conf 的 peer 里（那个 peer 被删过），跳过生成 client.conf"
-            warn "  要新客户端请用：wg-relay add <名字>"
+            warn "  要新客户端请用：wg-relay user add <名字>"
         fi
     fi
     ensure_running
@@ -1163,14 +1206,25 @@ cmd_install(){
     cmd_qr client
 }
 
-cmd_add(){
+user_usage(){
+    echo "用法：wg-relay user {add NAME | list | rm NAME | qr NAME}"
+    echo "  用户名不区分大小写，统一按小写保存（Phone 与 phone 视为同一个用户）"
+}
+
+cmd_user_add(){
     need_root
     lock_config
-    local name="${1:-}"
-    [ -n "$name" ] || { read -r -p "用户名: " name; }
-    [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "用户名只能用字母/数字/下划线/连字符"
+    local raw="${1:-}" name
+    [ -n "$raw" ] || { read -r -p "用户名: " raw; }
+    [[ "$raw" =~ ^[A-Za-z0-9_-]+$ ]] || die "用户名只能用字母/数字/下划线/连字符"
+    name=$(norm_user "$raw")
+    [ "$name" != "wg0" ] || die "wg0 是服务端配置名，不能用作用户名"
     [ -f "$WG_CONF" ] || die "请先运行 repair"
-    [ -f "${WG_CONF_DIR}/${name}.conf" ] && die "用户 $name 已存在"
+    local exist
+    if exist=$(resolve_user "$name"); then
+        die "用户 $exist 已存在（用户名不区分大小写）"
+    fi
+    [ "$raw" = "$name" ] || info "用户名不区分大小写，已按小写保存：$name"
     local pub caddr lastn
     pub=$(write_client_conf "$name")
     # 同一公钥追加两次会让 wg syncconf 直接报错，先挡住
@@ -1189,13 +1243,13 @@ cmd_add(){
     unlock_config
 }
 
-cmd_rm(){
+cmd_user_rm(){
     need_root
     lock_config
-    local name="${1:-}"
-    [ -n "$name" ] || { read -r -p "要删除的用户名: " name; }
-    [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]] || die "用户名不合法"
-    [ -f "${WG_CONF_DIR}/${name}.conf" ] || die "用户 $name 不存在"
+    local raw="${1:-}" name
+    [ -n "$raw" ] || { read -r -p "要删除的用户名: " raw; }
+    [[ "$raw" =~ ^[A-Za-z0-9_-]+$ ]] || die "用户名不合法"
+    name=$(resolve_user "$raw") || die "用户 $raw 不存在"
     local pub
     pub=$(grep '^PrivateKey' "${WG_CONF_DIR}/${name}.conf" | awk '{print $3}' | wg pubkey)
     awk -v k="$pub" 'BEGIN{RS="";ORS="\n\n"} index($0, "PublicKey = " k) == 0 {print}' "$WG_CONF" > "${WG_CONF}.new"
@@ -1207,7 +1261,7 @@ cmd_rm(){
     unlock_config
 }
 
-cmd_list(){
+cmd_user_list(){
     local f
     echo "已配置客户端："
     for f in "${WG_CONF_DIR}"/*.conf; do
@@ -1221,9 +1275,9 @@ cmd_list(){
 
 cmd_qr(){
     need_root
-    local name="${1:-client}"
+    local raw="${1:-client}" name
+    name=$(resolve_user "$raw") || die "找不到用户 $raw（${WG_CONF_DIR}/${raw}.conf）"
     local f="${WG_CONF_DIR}/${name}.conf"
-    [ -f "$f" ] || die "找不到 $f"
     echo "----- ${name}.conf -----"
     cat "$f"
     if has qrencode; then
@@ -1234,11 +1288,77 @@ cmd_qr(){
     fi
 }
 
+cmd_uninstall(){
+    need_root
+    lock_config
+    local purge=0 a
+    for a in "$@"; do case "$a" in --purge|purge) purge=1 ;; esac; done
+    [ -d "$WG_CONF_DIR" ] || [ -f "${WG_BIN_DIR}/wg-relay" ] || die "没有发现已安装的 wg-relay"
+    case "$WG_CONF_DIR" in ""|/) die "WG_CONF_DIR 非法，拒绝卸载" ;; esac
+    warn "卸载会停掉隧道，删除配置、密钥、防火墙规则；所有客户端都要重新导入。"
+    read -r -p "确认请输入 YES: " ans
+    [ "$ans" = "YES" ] || die "已取消"
+    # 端口必须在删配置之前取：手工卸载清单常犯的错是先删 /etc/wireguard 再读端口，结果取空
+    local port=""
+    [ -f "$WG_CONF" ] && port=$(read_port)
+    backup || true
+    # 1) 停服务、删单元
+    local u
+    for u in wg-watchdog.timer wg-watchdog.service wg-relay-boot.service "wg-quick@${WG_IF}"; do
+        systemctl disable --now "$u" >/dev/null 2>&1 || true
+    done
+    wg-quick down "$WG_IF" >/dev/null 2>&1 || true
+    ip link del "$WG_IF" >/dev/null 2>&1 || true
+    rm -f "${WG_SYSTEMD_DIR}/wg-relay-boot.service" "${WG_SYSTEMD_DIR}/wg-watchdog.service" "${WG_SYSTEMD_DIR}/wg-watchdog.timer" \
+          "${WG_SYSTEMD_DIR}/multi-user.target.wants/wg-relay-boot.service" \
+          "${WG_SYSTEMD_DIR}/multi-user.target.wants/wg-quick@${WG_IF}.service" \
+          "${WG_SYSTEMD_DIR}/timers.target.wants/wg-watchdog.timer"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl reset-failed >/dev/null 2>&1 || true
+    # 2) 删脚本、配置与附属文件（备份已在上面生成）
+    rm -f "${WG_BIN_DIR}/wg-relay" "$WG_WATCHDOG"
+    rm -rf "$WG_CONF_DIR"
+    rm -f "$WG_RULES" "${WG_PROFILE_DIR}/wg-relay.sh" "${WG_DNSMASQ_DIR}/wg-dns.conf" \
+          "${WG_MODULES_DIR}/wireguard.conf" "${WG_LOGROTATE_DIR}/wg-watchdog" \
+          "${WG_LOCK_FILE}" "${WG_L2_STATE}" "${WG_L3_STATE}"
+    rm -f "${WG_SYSCTL_DIR}"/99-wireguard-*.conf "${WG_LOG_DIR}"/wg-watchdog*.log*
+    # 3) 防火墙：只删本脚本加的规则，不清空整张表（别家的规则留着）
+    if has iptables; then
+        iptables -D FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+        iptables -D FORWARD -i "$WG_IF" -j ACCEPT 2>/dev/null || true
+        iptables -D FORWARD -o "$WG_IF" -j ACCEPT 2>/dev/null || true
+        iptables -t nat -D POSTROUTING -s "${WG_SUBNET}.0/24" -o "$(default_iface)" -j MASQUERADE 2>/dev/null || true
+        iptables -P FORWARD ACCEPT 2>/dev/null || true
+        local r
+        local -a args
+        while read -r r; do
+            [ -n "$r" ] || continue
+            read -r -a args <<< "$r"; args[0]="-D"
+            iptables "${args[@]}" 2>/dev/null || true
+        done < <(iptables -S INPUT 2>/dev/null | grep -- '--hashlimit-name wg-limit')
+    fi
+    # 4) firewalld 端口（端口已提前取好）
+    if firewalld_active && [ -n "$port" ]; then
+        firewall-cmd --permanent --remove-port="${port}/udp" >/dev/null 2>&1 || true
+        firewall-cmd --remove-port="${port}/udp" >/dev/null 2>&1 || true
+    fi
+    # 5) 备份默认保留（含私钥，由用户自行处置）；--purge 才删
+    if [ "$purge" = "1" ]; then
+        rm -rf "$WG_BACKUPS"
+        ok "卸载完成，备份也已删除"
+    else
+        ok "卸载完成；配置备份保留在 $WG_BACKUPS（含私钥，确认不要了可加 --purge 重跑或手动删除）"
+    fi
+    info "软件包未自动卸载：apt remove wireguard-tools qrencode 或 dnf remove wireguard-tools qrencode"
+    info "若 dnsmasq 只为隧道 DNS 装的：systemctl disable --now dnsmasq"
+    unlock_config
+}
+
 # ---------------------------------------------------------------- 批量生成
-# 为什么单独写一套而不是 for 循环调 cmd_add：
+# 为什么单独写一套而不是 for 循环调 cmd_user_add：
 #  1) write_client_conf 每次都从 wg0.conf 里取"最大地址 +1"，如果先写 100 份配置文件、
 #     最后才统一追加 peer，这 100 份会全部抢到同一个 IP。所以地址必须自己递增。
-#  2) cmd_add 每加一个都要 sync_conf + 打印二维码，100 个就是 100 次 syncconf，慢且无意义。
+#  2) cmd_user_add 每加一个都要 sync_conf + 打印二维码，100 个就是 100 次 syncconf，慢且无意义。
 #     批量只在最后同步一次。
 #  3) 中途失败必须能整体回滚，否则会留下"配置文件生成了但 peer 没进 wg0.conf"的孤儿。
 
@@ -1347,7 +1467,7 @@ AI-Wireguard 批量客户端配置
 1. 每个文件对应一台设备，不要多人共用同一个。共用会出现两台设备抢同一份
    endpoint，双方都时断时续，而且服务端只能看到一个 peer 在线。
 2. 这个 zip 里含全部私钥。发出去之后立刻删除，别留在聊天记录、网盘或邮箱里。
-3. 某台设备丢失 → 在服务器上 wg-relay rm client1xx，其余设备不受影响。
+3. 某台设备丢失 → 在服务器上 wg-relay user rm client1xx，其余设备不受影响。
 
 参数（导入后一般不用改）
 ------------------------
@@ -1386,6 +1506,9 @@ cmd_batch(){
     local count="${pos[0]:-100}" start="${pos[1]:-100}" name_prefix="${pos[2]:-client}"
     case "$count" in ''|*[!0-9]*) die "个数必须是数字：wg-relay batch [个数] [起始编号]" ;; esac
     case "$start" in ''|*[!0-9]*) die "起始编号必须是数字" ;; esac
+    # 前缀同样不区分大小写，且必须校验字符集（否则可以拼出 ../ 之类的路径）
+    name_prefix=$(norm_user "$name_prefix")
+    [[ "$name_prefix" =~ ^[A-Za-z0-9_-]+$ ]] || die "前缀只能用字母/数字/下划线/连字符"
     [ "$count" -ge 1 ] || die "个数至少为 1"
     [ "$count" -le 200 ] || die "单次最多 200 个（再多请分批，避免一个 zip 里全是私钥）"
     [ -f "$WG_CONF" ] || die "请先运行 wg-relay repair"
@@ -1397,7 +1520,7 @@ cmd_batch(){
     local i name conflicts=""
     for ((i = 0; i < count; i++)); do
         name="${name_prefix}$((start + i))"
-        if [ -f "${WG_CONF_DIR}/${name}.conf" ] || grep -q "^#name=${name}$" "$WG_CONF" 2>/dev/null; then
+        if resolve_user "$name" >/dev/null || grep -q "^#name=${name}$" "$WG_CONF" 2>/dev/null; then
             conflicts="$conflicts $name"
         fi
     done
@@ -1526,7 +1649,7 @@ cmd_batch(){
 
     ok "已生成 $n 份配置并注册到服务端，打包：$out"
     info "服务端已生效，客户端导入即可用；zip 内含全部私钥，发出后请删除"
-    info "删除某个客户端：wg-relay rm ${name_prefix}${start}（不动其余设备）"
+    info "删除某个客户端：wg-relay user rm ${name_prefix}${start}（不动其余设备）"
     info "批量前的配置备份：$bak"
     unlock_config
 }
@@ -1566,21 +1689,28 @@ wg-relay (AI-Wireguard) $WG_VERSION build $WG_BUILD — WireGuard 中继标准�
   check --json     同上，但 stdout 输出机器可读的 JSON（给人看的文字走 stderr）
   repair           检查并修复，幂等，不动密钥和端口
   install          重装，会换密钥和端口（需输入 YES）
+  uninstall        卸载（需输入 YES；默认保留配置备份，--purge 一并删除）
   upgrade          检查更新；有更新先诊断环境，健康才升级，否则不动
   upgrade --check  只检查不升级（退出码 10 = 有可用更新）
   upgrade --yes    非交互升级（给定时任务用；诊断不过仍然拒绝）
-  add NAME         添加客户端，打印配置与二维码
+  user add NAME    添加用户，打印配置与二维码
+  user list        列出客户端与在线 peer
+  user rm NAME     删除用户
+  user qr NAME     显示指定用户二维码
   batch [N] [起]    批量生成 N 份（默认 100），从 client<起> 编号（默认 100），
                    注册进服务端并打包成 zip（含 README.txt）；起=100 时得到 client100~client199
                    地址默认只追加不复用（同一个 IP 永远对应同一个人）；要填中间的空洞加 --reuse
-  rm NAME          删除客户端
-  qr NAME          显示客户端二维码
-  list             列出客户端与在线 peer
   status           原始状态（wg show + iptables + 持久化）
   watchdog         重装/重启看门狗
   version          显示版本
   help             本帮助
   menu             交互菜单（不带参数时的默认）
+
+用户管理（用户名不区分大小写，统一按小写保存；add / list / rm / qr 仍可用，是旧别名）:
+  wg-relay user add phone     添加用户
+  wg-relay user list          列出用户
+  wg-relay user rm phone      删除用户
+  wg-relay user qr phone      显示二维码
 
 环境变量（都可选）:
   WG_SERVER_IP=<ip>          指定服务器公网 IP（自动检测失败时用）
@@ -1606,7 +1736,7 @@ wg-relay (AI-Wireguard) $WG_VERSION build $WG_BUILD — WireGuard 中继标准�
   wg-relay check            先只读体检
   wg-relay repair           再修复
   wg-relay upgrade          看看有没有新版，有就先诊断再升
-  wg-relay add phone
+  wg-relay user add phone
   wg-relay batch              批量 100 份：client100 ~ client199，打包成 zip
   wg-relay batch 30 200       批量 30 份：client200 ~ client229
   wg-relay batch 10 300 --reuse  空闲地址不够时，复用中间的地址空洞
@@ -1776,9 +1906,9 @@ cmd_menu(){
             1) cmd_repair ;;
             2) cmd_install ;;
             3) read -r -p "用户名 [client]: " u; cmd_qr "${u:-client}" ;;
-            4) read -r -p "用户名: " u; cmd_add "$u" ;;
-            5) cmd_list ;;
-            6) read -r -p "用户名: " u; cmd_rm "$u" ;;
+            4) read -r -p "用户名: " u; cmd_user_add "$u" ;;
+            5) cmd_user_list ;;
+            6) read -r -p "用户名: " u; cmd_user_rm "$u" ;;
             7) cmd_check ;;
             8) status ;;
             9) cmd_upgrade ask ;;
@@ -1797,17 +1927,27 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-menu}" in
         repair|fix)   cmd_repair ;;
         install)      cmd_install ;;
+        uninstall)    cmd_uninstall "${@:2}" ;;
+        user)
+            case "${2:-}" in
+                add)           cmd_user_add "${3:-}" ;;
+                list|ls)       cmd_user_list ;;
+                rm|remove|del) cmd_user_rm "${3:-}" ;;
+                qr)            cmd_qr "${3:-client}" ;;
+                ''|-h|--help|help) user_usage ;;
+                *) die "未知子命令：user ${2}（可用：add / list / rm / qr）" ;;
+            esac ;;
         upgrade)
             case "${2:-ask}" in
                 --check|check) cmd_upgrade check ;;
                 --yes|-y)      cmd_upgrade yes ;;
                 *)             cmd_upgrade ask ;;
             esac ;;
-        add)          cmd_add "${2:-}" ;;
+        add)          cmd_user_add "${2:-}" ;;
         batch)        cmd_batch "${@:2}" ;;
-        rm|remove)    cmd_rm "${2:-}" ;;
+        rm|remove)    cmd_user_rm "${2:-}" ;;
         qr)           cmd_qr "${2:-client}" ;;
-        list)         cmd_list ;;
+        list)         cmd_user_list ;;
         check|doctor)
             case "${2:-}" in
                 --json|json) cmd_check_json ;;

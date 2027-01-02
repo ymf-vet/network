@@ -239,10 +239,12 @@ systemctl(){
     local a1="${1:-}" a2="${2:-}" st
     case "$a1" in
         is-active)
-            [ "$a2" = "--quiet" ] && a2="${3:-}"
+            local q=0
+            [ "$a2" = "--quiet" ] && { q=1; a2="${3:-}"; }
             st=$(_svc_state "$a2") || st="inactive"
             [ -n "$st" ] || st="inactive"
-            [ "$st" = "active" ] || [ "${2:-}" = "--quiet" ] || printf '%s\n' "$st"
+            # 与真实 systemctl 一致：非 --quiet 时总是打印状态（active 也打印），返回 0 仅当 active
+            [ "$q" = "1" ] || printf '%s\n' "$st"
             [ "$st" = "active" ] ;;
         enable)  : ;;
         start)   _svc_set "$a2" active ;;
@@ -355,6 +357,21 @@ seed_healthy_firewall(){   # 一套完整规则，供看门狗 L1 判定"健康"
     printf 'FORWARD DROP\n' >> "$IPT_POLICY"
 }
 
+# 有状态的 firewalld mock：端口是否放行看 $T/fw.port 是否存在（0.3.6 新增用例用）
+fw_mock_open(){
+    export FW_PORT_FILE="$T/fw.port"
+    firewall-cmd(){
+        printf 'firewall-cmd %s\n' "$*" >> "$MOCK_LOG"
+        case "$*" in
+            *--query-port=*)   [ -f "$FW_PORT_FILE" ] ;;
+            *--add-port=*)     touch "$FW_PORT_FILE"; return 0 ;;
+            *--remove-port=*)  rm -f "$FW_PORT_FILE"; return 0 ;;
+            *) return 0 ;;
+        esac
+    }
+    export -f firewall-cmd
+}
+
 # ---------------------------------------------------------------- 用例
 t_syntax(){
     bash -n "$SCRIPT" || { echo "    x bash -n 失败"; T_FAIL=1; }
@@ -441,7 +458,7 @@ t_p1_4_repair_makes_client_conf(){
     # 公钥重复必须挡住，而不是让 wg syncconf 报错
     cp "${WG_CONF_DIR}/cprivatekey" "${WG_CONF_DIR}/dup.key"
     local out rc
-    out=$( (cmd_add dup) 2>&1 ); rc=$?
+    out=$( (cmd_user_add dup) 2>&1 ); rc=$?
     assert_rc "$rc" 1 "重复公钥必须被拒绝"
     assert_contains "$out" "重复" "错误信息要说清是公钥重复"
     assert_no_file "${WG_CONF_DIR}/dup.conf" "被拒绝时要回滚生成的配置"
@@ -1074,7 +1091,7 @@ t_batch_holes_reported(){
     (cmd_batch 3 100) >/dev/null 2>&1
     # 必须用 cmd_rm 造空洞：它会同时删掉 .conf/.key，那个地址才真的空出来。
     # 只在 wg0.conf 里删行是"孤儿配置"场景，地址仍然被 .conf 占着（另有用例覆盖）。
-    (cmd_rm client101) >/dev/null 2>&1
+    (cmd_user_rm client101) >/dev/null 2>&1
     local out
     out=$( (cmd_check) 2>&1 )
     assert_contains "$out" "空洞" "check 要报出地址空洞，否则用户不知道地址在浪费"
@@ -1087,8 +1104,8 @@ t_batch_reuse_fills_hole(){
     export WG_BATCH_OUT="$T"
     (cmd_batch 4 100) >/dev/null 2>&1        # .3 .4 .5 .6
     # 用 cmd_rm 删掉中间两个，制造连续空洞 .4 .5
-    (cmd_rm client101) >/dev/null 2>&1
-    (cmd_rm client102) >/dev/null 2>&1
+    (cmd_user_rm client101) >/dev/null 2>&1
+    (cmd_user_rm client102) >/dev/null 2>&1
     (cmd_batch 2 900 --reuse) >/dev/null 2>&1
     local a900 a901
     a900=$(grep -A2 '^#name=client900' "$WG_CONF" | grep -oE '10\.9\.0\.[0-9]+')
@@ -1102,7 +1119,7 @@ t_batch_no_reuse_by_default(){
     seed_server_conf
     export WG_BATCH_OUT="$T"
     (cmd_batch 4 100) >/dev/null 2>&1
-    (cmd_rm client101) >/dev/null 2>&1      # 制造空洞 .4
+    (cmd_user_rm client101) >/dev/null 2>&1      # 制造空洞 .4
     # 不加 --reuse：应当继续追加（.7），而不是复用 .4
     (cmd_batch 1 900) >/dev/null 2>&1
     local a
@@ -1221,7 +1238,7 @@ t_add_rollback_removes_key(){
     # 预置一个与已有 peer 相同的私钥，让 add 撞公钥
     printf 'PRIVclient' > "${WG_CONF_DIR}/dup.key"
     local out rc
-    out=$( (cmd_add dup) 2>&1 ); rc=$?
+    out=$( (cmd_user_add dup) 2>&1 ); rc=$?
     assert_rc "$rc" 1 "撞公钥应失败"
     assert_no_file "${WG_CONF_DIR}/dup.key" "回滚必须连 .key 一起删"
     assert_no_file "${WG_CONF_DIR}/dup.conf" "回滚要删 .conf"
@@ -1272,7 +1289,7 @@ t_config_lock(){
     flock(){ printf 'flock %s\n' "$*" >> "$MOCK_LOG"; return 1; }
     export -f flock
     local out rc
-    out=$( (cmd_add lockuser) 2>&1 ); rc=$?
+    out=$( (cmd_user_add lockuser) 2>&1 ); rc=$?
     assert_rc "$rc" 1 "拿不到锁时应拒绝修改"
     assert_contains "$out" "正在修改配置" "要说明是并发冲突"
     assert_no_file "${WG_CONF_DIR}/lockuser.conf" "拿不到锁不能写配置"
@@ -1304,14 +1321,14 @@ t_client_allowedips_no_ipv6_default(){
     assert_contains "$c" "AllowedIPs = 0.0.0.0/0" "默认客户端配置必须转发 IPv4"
     assert_not_contains "$c" "::/0" "无 IPv6 出口的服务器不应默认写 ::/0（会黑洞拖慢）"
 
-    out=$( (cmd_add phone) 2>&1 ); rc=$?
+    out=$( (cmd_user_add phone) 2>&1 ); rc=$?
     assert_rc "$rc" 0 "add 应成功"
     c=$(cat "${WG_CONF_DIR}/phone.conf" 2>/dev/null)
     assert_contains "$c" "AllowedIPs = 0.0.0.0/0" "add 生成的配置也要用默认 AllowedIPs"
     assert_not_contains "$c" "::/0" "add 生成的配置同样不该默认带 ::/0"
 
     WG_ALLOWED_IPS="0.0.0.0/0, ::/0"; export WG_ALLOWED_IPS
-    out=$( (cmd_add v6) 2>&1 ); rc=$?
+    out=$( (cmd_user_add v6) 2>&1 ); rc=$?
     assert_rc "$rc" 0 "有 IPv6 出口时应能显式开启"
     assert_contains "$(cat "${WG_CONF_DIR}/v6.conf" 2>/dev/null)" "AllowedIPs = 0.0.0.0/0, ::/0" \
         "WG_ALLOWED_IPS 应覆盖默认值"
@@ -1349,6 +1366,189 @@ t_check_flags_persist_rate_drift(){
     assert_not_contains "$out" "防火墙落盘规则限速值" "repair 重写落盘规则后不应再告警"
 }
 
+# ---------------------------------------------------------------- 0.3.6 新增
+t_user_group_cli(){
+    load
+    seed_server_conf
+    local out rc
+    out=$(bash "$SCRIPT" user add Phone 2>&1); rc=$?
+    assert_rc "$rc" 0 "user add 应成功"
+    assert_contains "$out" "已添加用户 phone" "大写输入按小写保存"
+    assert_file "${WG_CONF_DIR}/phone.conf" "应生成 phone.conf"
+    # 用目录列表断言大小写：Windows / macOS 文件系统不区分大小写，[ -f Phone.conf ] 会命中 phone.conf
+    assert_not_contains "$(ls "$WG_CONF_DIR")" "Phone.conf" "不该生成大写文件名"
+    assert_contains "$(cat "$WG_CONF")" "AllowedIPs = 10.9.0.3/32" "应追加 peer"
+    out=$(bash "$SCRIPT" user list 2>&1)
+    assert_contains "$out" "phone" "user list 要列出用户"
+    out=$(bash "$SCRIPT" user qr PHONE 2>&1); rc=$?
+    assert_rc "$rc" 0 "user qr 应忽略大小写"
+    assert_contains "$out" "phone.conf" "qr 显示的是实际配置"
+    out=$(bash "$SCRIPT" user rm PHONE 2>&1); rc=$?
+    assert_rc "$rc" 0 "user rm 应忽略大小写"
+    assert_contains "$out" "已删除用户 phone" "提示实际删除的名字"
+    assert_no_file "${WG_CONF_DIR}/phone.conf" "配置文件应删除"
+    assert_no_file "${WG_CONF_DIR}/phone.key" "私钥应删除"
+    assert_not_contains "$(cat "$WG_CONF")" "10.9.0.3/32" "peer 应从 wg0.conf 移除"
+}
+
+t_user_case_insensitive(){
+    load
+    seed_server_conf
+    (cmd_user_add Alice) >/dev/null 2>&1
+    local out rc
+    out=$( (cmd_user_add ALICE) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "大小写不同也算重名"
+    assert_contains "$out" "已存在" "要说明用户已存在"
+    assert_not_contains "$(ls "$WG_CONF_DIR")" "ALICE.conf" "不得生成第二个用户"
+    out=$( (cmd_user_add alice) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "全小写同样判重"
+    out=$( (cmd_user_rm ALiCe) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "删除应不区分大小写"
+    assert_no_file "${WG_CONF_DIR}/alice.conf" "应删掉实际文件"
+    out=$( (cmd_user_add ALICE) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "删除后可用任意大小写重新添加"
+    assert_file "${WG_CONF_DIR}/alice.conf" "重新添加仍按小写保存"
+}
+
+t_user_legacy_mixedcase(){
+    load
+    seed_server_conf
+    # 模拟 0.3.6 之前用大写建的老用户：磁盘上是 Phone.conf + Phone.key，wg0.conf 里有对应 peer
+    local priv pub
+    priv=$(wg genkey); printf '%s\n' "$priv" > "${WG_CONF_DIR}/Phone.key"
+    pub=$(printf '%s' "$priv" | wg pubkey)
+    cat > "${WG_CONF_DIR}/Phone.conf" <<EOF
+[Interface]
+PrivateKey = $priv
+Address = 10.9.0.4/24
+DNS = 1.1.1.1, 8.8.8.8
+MTU = 1420
+
+[Peer]
+PublicKey = PUBserver
+Endpoint = 203.0.113.10:51820
+AllowedIPs = 0.0.0.0/0
+EOF
+    printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.9.0.4/32\n' "$pub" >> "$WG_CONF"
+    local out rc
+    out=$( (cmd_user_add phone) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "老的大写用户也要挡住小写重名"
+    # 大小写不敏感文件系统（Windows/macOS）上解析到的小写名与 Linux 上的实际名不同，统一小写后比对
+    assert_contains "$(printf '%s' "$out" | tr 'A-Z' 'a-z')" "phone 已存在" "报错要说明该用户已存在"
+    out=$( (cmd_qr PHONE) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "qr 要能忽略大小写找到老用户"
+    assert_contains "$(printf '%s' "$out" | tr 'A-Z' 'a-z')" "phone.conf" "qr 显示实际配置"
+    out=$( (cmd_user_rm phone) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "老用户也能用小写删除"
+    assert_no_file "${WG_CONF_DIR}/Phone.conf" "删的是磁盘上的 Phone.conf"
+    assert_not_contains "$(cat "$WG_CONF")" "10.9.0.4/32" "peer 也要删掉"
+}
+
+t_user_group_usage(){
+    load
+    seed_server_conf
+    local out rc
+    out=$(bash "$SCRIPT" user 2>&1); rc=$?
+    assert_rc "$rc" 0 "user 无参数应打印用法"
+    assert_contains "$out" "user {add" "用法里要有子命令"
+    out=$(bash "$SCRIPT" user bogus 2>&1); rc=$?
+    assert_rc "$rc" 1 "未知子命令应失败"
+    # 旧别名仍然可用
+    out=$( (cmd_user_add aliasuser) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "add 旧函数仍可用"
+    out=$(bash "$SCRIPT" list 2>&1)
+    assert_contains "$out" "aliasuser" "list 别名仍可用"
+    out=$(bash "$SCRIPT" rm ALIASUSER 2>&1); rc=$?
+    assert_rc "$rc" 0 "rm 别名 + 大小写不敏感仍可用"
+    assert_no_file "${WG_CONF_DIR}/aliasuser.conf" "别名删除要真的删掉"
+}
+
+t_firewalld_opens_port(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    printf 'firewalld active\n' >> "$SVC_STATE"
+    fw_mock_open
+    local out
+    out=$( (cmd_repair) 2>&1 )
+    assert_contains "$out" "firewalld 已放行 UDP 51820" "repair 要自动在 firewalld 放行端口"
+    assert_file "$FW_PORT_FILE" "端口应处于放行状态"
+    assert_contains "$(cat "$MOCK_LOG")" "--permanent --add-port=51820/udp" "要写永久规则，重启后不丢"
+    # 幂等：已放行时不再重复添加
+    : > "$MOCK_LOG"
+    (cmd_repair) >/dev/null 2>&1
+    assert_not_contains "$(cat "$MOCK_LOG")" "--add-port=51820/udp" "已放行不应重复添加"
+}
+
+t_check_firewalld_port(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    printf 'firewalld active\n' >> "$SVC_STATE"
+    fw_mock_open
+    local out
+    out=$( (cmd_check) 2>&1 )
+    assert_contains "$out" "[FAIL] firewalld 未放行 UDP 51820" "端口没放行时 check 必须判 FAIL"
+    touch "$FW_PORT_FILE"
+    out=$( (cmd_check) 2>&1 )
+    assert_not_contains "$out" "firewalld 未放行" "端口放行后不应再报未放行"
+    assert_contains "$out" "firewalld 已放行 UDP 51820" "要确认端口已放行"
+    assert_contains "$out" "reload 会清空" "仍要提醒 reload 风险"
+}
+
+t_uninstall_cleans_up(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    mkdir -p "$T/profile.d" "$T/dnsmasq.d" "$T/modules-load.d" "$T/logrotate.d" "$T/log"
+    touch "$T/profile.d/wg-relay.sh" "$T/dnsmasq.d/wg-dns.conf" "$T/modules-load.d/wireguard.conf" \
+          "$T/logrotate.d/wg-watchdog" "$T/log/wg-watchdog.log" "$T/sysctl.d/99-wireguard-forward.conf" \
+          "$T/systemd/wg-relay-boot.service" "$T/systemd/wg-watchdog.service" "$T/systemd/wg-watchdog.timer" \
+          "$T/bin/wg-relay" "$T/bin/wg-watchdog.sh" "$WG_RULES"
+    export WG_PROFILE_DIR="$T/profile.d" WG_DNSMASQ_DIR="$T/dnsmasq.d" WG_MODULES_DIR="$T/modules-load.d"
+    # firewalld 端口也要在删配置之前取到端口再移除
+    printf 'firewalld active\n' >> "$SVC_STATE"
+    fw_mock_open
+    touch "$FW_PORT_FILE"
+    local out rc
+    out=$(printf 'no\n' | (cmd_uninstall) 2>&1); rc=$?
+    assert_rc "$rc" 1 "不是 YES 应取消"
+    assert_file "${WG_CONF_DIR}/wg0.conf" "取消时不能删任何东西"
+    out=$(printf 'YES\n' | (cmd_uninstall) 2>&1); rc=$?
+    assert_rc "$rc" 0 "uninstall 应成功"
+    assert_no_file "${WG_CONF_DIR}/wg0.conf" "配置目录应删除"
+    assert_no_file "$T/bin/wg-relay" "主脚本应删除"
+    assert_no_file "$T/bin/wg-watchdog.sh" "看门狗脚本应删除"
+    assert_no_file "$T/systemd/wg-watchdog.timer" "单元应删除"
+    assert_no_file "$T/profile.d/wg-relay.sh" "profile.d 残留应删除"
+    assert_no_file "$T/dnsmasq.d/wg-dns.conf" "dnsmasq 残留应删除"
+    assert_no_file "$T/sysctl.d/99-wireguard-forward.conf" "sysctl 文件应删除"
+    assert_no_file "$WG_RULES" "rules.v4 应删除"
+    assert_no_file "$T/log/wg-watchdog.log" "日志应删除"
+    assert_no_file "$FW_PORT_FILE" "firewalld 端口应移除（端口要在删配置前取到）"
+    assert_contains "$(cat "$MOCK_LOG")" "--permanent --remove-port=51820/udp" "要移除永久端口规则"
+    # 防火墙只删本脚本规则，不清空整张表
+    assert_not_contains "$(cat "$IPT_STATE")" "wg-limit" "限速规则应删除"
+    assert_not_contains "$(cat "$IPT_STATE")" "MASQUERADE" "NAT 规则应删除"
+    assert_contains "$(cat "$IPT_POLICY")" "FORWARD ACCEPT" "FORWARD 策略恢复 ACCEPT"
+    # 备份默认保留
+    local n
+    n=$(ls "$WG_BACKUPS"/wg-*.tar.gz 2>/dev/null | wc -l)
+    [ "$n" -ge 1 ] || { echo "    x 卸载前应自动备份"; T_FAIL=1; }
+}
+
+t_uninstall_purge_backups(){
+    load
+    seed_server_conf
+    mkdir -p "$WG_BACKUPS"; touch "$WG_BACKUPS/old.tar.gz"
+    export WG_PROFILE_DIR="$T/profile.d" WG_DNSMASQ_DIR="$T/dnsmasq.d" WG_MODULES_DIR="$T/modules-load.d"
+    local out rc
+    out=$(printf 'YES\n' | (cmd_uninstall --purge) 2>&1); rc=$?
+    assert_rc "$rc" 0 "uninstall --purge 应成功"
+    [ -d "$WG_BACKUPS" ] && { echo "    x --purge 应删除备份目录"; T_FAIL=1; }
+    assert_contains "$out" "备份也已删除" "要说明备份已删"
+}
+
 # ---------------------------------------------------------------- 运行
 ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_p1_1_systemd_takeover t_p1_2_rate_default t_p1_2_rate_configurable t_p1_3_persist
@@ -1375,7 +1575,10 @@ ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_add_rollback_removes_key t_upgrade_sha256_mismatch t_upgrade_sha256_ok
      t_watchdog_sed_special t_config_lock t_check_traffic_alive t_menu_order
      t_client_allowedips_no_ipv6_default t_check_flags_watchdog_rate_drift
-     t_check_flags_persist_rate_drift)
+     t_check_flags_persist_rate_drift
+     t_user_group_cli t_user_case_insensitive t_user_legacy_mixedcase t_user_group_usage
+     t_firewalld_opens_port t_check_firewalld_port
+     t_uninstall_cleans_up t_uninstall_purge_backups)
 
 echo "AI-Wireguard 测试套件  (bash $BASH_VERSION)"
 echo "脚本：$SCRIPT"

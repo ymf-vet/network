@@ -1,6 +1,6 @@
 # AI-Wireguard · WireGuard 中继标准包
 
-**版本 0.3.5** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
+**版本 0.3.6** · 开源（MIT 许可，详见 [LICENSE](LICENSE)） · [English](README.en.md)
 
 > **关于归属**：本项目是 ymf-vet 的**基础设施工具**（网络底座），不是喻马分知识系统的一部分。
 > 它本身完全通用，任何人都能用。关系见文末「为什么在 ymf-vet 名下」。
@@ -21,8 +21,8 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，1823 行（有效代码 1483、空行 135、注释 205），幂等 |
-| `tests/run.sh` | 可复现测试，73 个用例，不需要 root、不需要真实 iptables |
+| `wg_relay.sh` | 全部功能，1963 行（有效代码 1605、空行 140、注释 218），幂等 |
+| `tests/run.sh` | 可复现测试，81 个用例，不需要 root、不需要真实 iptables |
 | `tests/server-selftest.sh` | 服务器自检：在真实服务器上走一遍 batch 逻辑（临时配置、自动恢复），全过再批量生成真实配置 |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
@@ -31,7 +31,15 @@ wg-relay menu  交互菜单
 
 ## 现状与演进
 
-**当前版本 0.3.5** —— 在 0.3.2 基础上消化了一份静态审阅和一份 Rocky Linux 8.4 实机报告：
+**当前版本 0.3.6** —— 吸收一份外部社区文档（安装/卸载/优化建议）后的三个收口：
+用户管理收成 `user add / list / rm / qr` 一组，**用户名不区分大小写**；
+firewalld 在跑时 `repair` 自动放行中继端口，`check` 未放行直接判 FAIL；
+新增 `uninstall` 子命令（先备份、只删本脚本加的规则、默认保留备份）。
+
+**0.3.6 修了什么**：一句话概括是"**社区文档里属于脚本空白点的进代码，属于环境取舍的留在文档**"。
+明细见下方「0.3.6 修了什么」。
+
+**0.3.5** —— 在 0.3.2 基础上消化了一份静态审阅和一份 Rocky Linux 8.4 实机报告：
 把"握手陈旧≠掉线"的看门狗判活缺陷修进代码，加入 L3 SSH 控制面观测，
 并补上供应链校验、并发锁与文档/小 bug 修复。
 
@@ -139,17 +147,22 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | `wg-relay upgrade` | **自升级**。有更新先诊断环境，健康才升，否则一行代码都不改 |
 | `wg-relay upgrade --check` | 只检查不升级，有可用更新时退出码 10 |
 | `wg-relay install` | 重装。**会换密钥和端口**，需输入 YES 确认 |
-| `wg-relay add NAME` | 加用户，自动分配 IP，打印配置和二维码 |
+| `wg-relay uninstall` | 卸载。需输入 YES 确认；先自动备份，只删本脚本加的防火墙规则，**默认保留配置备份**（含私钥） |
+| `wg-relay uninstall --purge` | 同上，并连备份目录一起删除 |
+| `wg-relay user add NAME` | 添加用户，自动分配 IP，打印配置和二维码。**用户名不区分大小写**，统一按小写保存 |
+| `wg-relay user list` | 列出所有客户端 + 在线 peer |
+| `wg-relay user rm NAME` | 删除用户（不区分大小写，`user rm PHONE` 能删掉 `phone`） |
+| `wg-relay user qr NAME` | 显示指定用户二维码 |
 | `wg-relay batch` | **批量生成**。默认 100 份（`client100`~`client199`），注册进服务端并打包成 zip，附 `README.txt` |
-| `wg-relay batch N [起始] [前缀]` | 自定义数量与编号，如 `batch 30 200` → `client200`~`client229` |
-| `wg-relay rm NAME` | 删用户 |
-| `wg-relay list` | 列出所有客户端 + 在线 peer |
-| `wg-relay qr NAME` | 显示指定用户二维码 |
+| `wg-relay batch N [起始] [前缀]` | 自定义数量与编号，如 `batch 30 200` → `client200`~`client229`；前缀同样不区分大小写 |
 | `wg-relay status` | 原始输出（wg show + iptables + 持久化状态） |
 | `wg-relay help` | 用法与环境变量一览 |
-| `wg-relay version` | 显示版本号**和构建标识**（`0.3.5 (build 2026-12-26)`） |
+| `wg-relay version` | 显示版本号**和构建标识**（`0.3.6 (build 2027-01-02)`） |
 | `wg-relay watchdog` | 重装/重启看门狗 |
 | `wg-relay menu` | 交互菜单 |
+
+> 0.3.6 起用户管理是 `user` 一组：`user add` / `user list` / `user rm` / `user qr`。
+> 旧的 `add` / `list` / `rm` / `qr` 仍可用，是兼容别名，等价于对应的 `user` 子命令。
 
 `status` 给的是原始状态（脱敏示例），密钥、端口、内网地址都已隐去——
 字段结构和权限位仍然可读，方便你看懂该关注哪几行：
@@ -279,6 +292,39 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 
 **自愈不动的东西**：密钥、端口、客户端配置。反复跑 `repair` 不会让你手机上的配置失效。
 
+## 0.3.6 修了什么
+
+来源是一份外部社区文档《wg-relay 安装 / 卸载 / 优化建议》（2027-01，基于 0.3.5 build 2026-12-26）。
+处理原则和之前一致：**属于脚本空白点的进代码，属于环境取舍的留在文档**。
+
+### 进代码的三件事
+
+| 项 | 之前 | 现在 |
+|---|---|---|
+| firewalld 端口是脚本空白点 | 脚本只写 iptables；firewalld 在跑时端口没放行，服务端 `check` 全绿、客户端却一个包都进不来；`check` 也只报"firewalld 在运行" | `repair`/`install` 检测到 firewalld 在跑就自动 `--add-port`（运行时 + `--permanent`，幂等）；`check` 端口没放行直接判 **FAIL** 并指路 `repair`，已放行给 OK；"reload 会清空 iptables"的 WARN 保留 |
+| 用户管理散落 + 大小写敏感 | `add`/`list`/`rm`/`qr` 四个平级命令；`Phone` 与 `phone` 能建出两个用户，在大小写不敏感的文件系统上还会互相覆盖 | 收成 `user add / list / rm / qr` 一组（旧命令保留为兼容别名）；**用户名不区分大小写**：新用户统一按小写保存，查找/删除/二维码忽略大小写，兼容升级前用大写建的老用户（`Phone.conf` 能被 `user rm phone` 找到）；`batch` 前缀同样规范化并校验字符集 |
+| 没有卸载子命令 | 只能照社区文档手工逐项删；那份清单先 `rm -rf /etc/wireguard` 再读端口（必然取空）、`rm -rf /root/wg-backups`（会误删手工备份）、`iptables -F`（清空整张表） | 新增 `wg-relay uninstall`：先取端口再删配置、先自动备份、停服务删单元、只删本脚本加的 iptables 规则并把 `FORWARD` 恢复 `ACCEPT`、firewalld 移除端口、默认**保留**备份（`--purge` 才删）、不自动卸软件包（只给命令） |
+
+### 没进代码的（以及为什么）
+
+- **`WG_RATE` "家宽 1000~3000 足够、不要随意 10000"**：与实测相反。1000 包/秒 × 1420B ≈ 11 Mbps，
+  正是撞限流的值；`WG_RATE=10000` 是按 12-19 实测调出来的，默认值仍保持 1000。
+- **`WG_DNS` "不建议指向隧道内地址"**：现役 `10.9.0.1` + dnsmasq 是实测改善网页首开的选择，默认值不动。
+- **"改 SSH 高位端口 / 加 fail2ban"**：与本项目"不改认证方式、不主动加装安全软件"的边界冲突，
+  且仅公钥、fail2ban 在那台机器上已就位。
+- **社区文档里双向 UDP 探测的方法学问题**（服务端 `PONG` 从随机源端口发回，对称 NAT 下会被丢，
+  可能误判"回程不通"）：属于文档表述，不进脚本。
+
+**行数**：1963 行（有效代码 1605 / 空行 140 / 注释 218），比 0.3.5 增 140 行。
+`uninstall` 与 firewalld 端口闭环各约 60/30 行，用户组与大小写约 30 行，其余是测试与文档配套。
+ROADMAP 的"有效代码软上限"随之从 1500 调到 1700，理由与"下次再涨先考虑外部脚本"的约束见 ROADMAP。
+
+### 真机验证状态
+
+0.3.6 的改动只在 mock 套件（81 个用例，全过）里验证过；**尚未上传到实机**。
+下次 `ssh vps113` 时可先跑 `firewall-cmd --list-ports` 对照 `check` 的新判定，
+确认 12-21 重装后的端口是否真的放行过——这是 0.3.6 最值得在真机上核对的一条。
+
 ## 0.3.5 修了什么
 
 来源是 12-15 的两份材料：一份静态审阅和一份 Rocky Linux 8.4 实机报告。
@@ -347,7 +393,7 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 **真实 iptables** 并把系统 INPUT 限速规则改成测试端口，也就是**测试污染了生产防火墙**。
 
 修法是 `hide_has()`：让"命令不存在"成为测试自己声明的事实，而不是环境偶然。
-这批用例（0.3.2 时 60 个，0.3.5 起 70 个，12-19 反馈回流后 73 个）在任何机器上跑都不会碰真实系统。
+这批用例（0.3.2 时 60 个，0.3.5 起 70 个，12-19 反馈回流后 73 个，0.3.6 起 81 个）在任何机器上跑都不会碰真实系统。
 
 ### 体检增强
 
@@ -499,6 +545,12 @@ reload 之后 `iptables -S FORWARD` 只剩 `-P FORWARD DROP`，`nat POSTROUTING`
 **NAT 没了 = 客户端立刻断网**。兜底是看门狗（最长 2 分钟），根治是 reload 后紧跟一条 `wg-relay repair`。
 `check` 检测到 firewalld 在运行时会主动提醒这一条。
 
+**端口放行（0.3.6 起自动处理）。** firewalld 的 INPUT 链优先于脚本写的 iptables：端口没在 firewalld
+放行时，服务端看起来一切正常，客户端握手包却一个都进不来。现在 `repair`/`install` 发现 firewalld
+在跑会自动 `firewall-cmd --add-port=<端口>/udp` 并写 `--permanent`；`check` 发现端口没放行直接判
+**FAIL**（不是普通提醒）。如果之前手工放行过旧端口，换端口后旧端口不会自动移除，按需手工
+`firewall-cmd --permanent --remove-port=<旧端口>/udp`。
+
 **3. 管理服务器时先停客户端隧道。**
 客户端 `AllowedIPs = 0.0.0.0/0` 会把**发往服务器公网 IP 的 SSH 也带进隧道**，然后被防火墙策略挡掉——
 管理通道自锁，只能从控制台救。要么先停隧道走公网，要么把服务器 IP 从客户端 `AllowedIPs` 里排除。
@@ -618,7 +670,7 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 73 个用例
+bash tests/run.sh          # 81 个用例
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
 
