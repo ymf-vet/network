@@ -106,6 +106,14 @@ resolve_user(){   # $1=用户名（任意大小写）；输出磁盘上的实际
     return 1
 }
 
+# 确认提示：不区分大小写，y / yes 都算同意（可带空白）；其余输入（n / no / 空）一律视为取消
+confirm_yes(){   # $1=提示语
+    local a
+    read -r -p "$1" a || return 1
+    a=$(printf '%s' "${a:-}" | tr -d '[:space:]' | tr 'A-Z' 'a-z')
+    case "$a" in y|yes) return 0 ;; *) return 1 ;; esac
+}
+
 # 配置并发锁：add/batch/rm 都会改 wg0.conf，避免两人同时写互相覆盖。
 # 没有 flock 的环境（如 Git Bash）静默跳过，不阻断正常使用。
 _LOCK_HELD=0
@@ -1184,8 +1192,7 @@ cmd_install(){
     need_root
     warn "重新安装会生成新的服务端密钥和端口，所有客户端都要重新导入配置。"
     warn "只想换端口的话不要跑 install：改 wg0.conf 的 ListenPort 再 repair 即可。"
-    read -r -p "确认请输入 YES: " ans
-    [ "$ans" = "YES" ] || die "已取消"
+    confirm_yes "确认请输入 YES（或 y）: " || die "已取消"
     ensure_packages
     ensure_sysctl
     backup
@@ -1292,12 +1299,11 @@ cmd_uninstall(){
     need_root
     lock_config
     local purge=0 a
-    for a in "$@"; do case "$a" in --purge|purge) purge=1 ;; esac; done
+    for a in "$@"; do case "$(norm_user "$a")" in --purge|purge) purge=1 ;; esac; done
     [ -d "$WG_CONF_DIR" ] || [ -f "${WG_BIN_DIR}/wg-relay" ] || die "没有发现已安装的 wg-relay"
     case "$WG_CONF_DIR" in ""|/) die "WG_CONF_DIR 非法，拒绝卸载" ;; esac
     warn "卸载会停掉隧道，删除配置、密钥、防火墙规则；所有客户端都要重新导入。"
-    read -r -p "确认请输入 YES: " ans
-    [ "$ans" = "YES" ] || die "已取消"
+    confirm_yes "确认请输入 YES（或 y）: " || die "已取消"
     # 端口必须在删配置之前取：手工卸载清单常犯的错是先删 /etc/wireguard 再读端口，结果取空
     local port=""
     [ -f "$WG_CONF" ] && port=$(read_port)
@@ -1498,7 +1504,7 @@ cmd_batch(){
     local reuse=0 pos=()
     local a
     for a in "$@"; do
-        case "$a" in
+        case "$(norm_user "$a")" in
             --reuse|reuse) reuse=1 ;;
             *) pos+=("$a") ;;
         esac
@@ -1684,13 +1690,14 @@ cmd_help(){
 wg-relay (AI-Wireguard) $WG_VERSION build $WG_BUILD — WireGuard 中继标准包（单文件，幂等）
 
 用法: wg-relay <命令> [参数]
+      命令、子命令、开关与确认词均不区分大小写；确认提示输入 y 或 yes 即同意（n / 回车取消）
 
   check            完整体检，只读，排障第一步
   check --json     同上，但 stdout 输出机器可读的 JSON（给人看的文字走 stderr）
   repair           检查并修复，幂等，不动密钥和端口
-  install          重装，会换密钥和端口（需输入 YES）
-  uninstall        卸载（需输入 YES；默认保留配置备份，--purge 一并删除）
-  upgrade          检查更新；有更新先诊断环境，健康才升级，否则不动
+  install          重装，会换密钥和端口（需输入 YES 或 y）
+  uninstall        卸载（需输入 YES 或 y；默认保留配置备份，--purge 一并删除）
+  upgrade          检查更新；有更新先诊断环境，健康才升级，否则不动（交互确认支持 y/yes/n/no，不区分大小写）
   upgrade --check  只检查不升级（退出码 10 = 有可用更新）
   upgrade --yes    非交互升级（给定时任务用；诊断不过仍然拒绝）
   user add NAME    添加用户，打印配置与二维码
@@ -1852,9 +1859,7 @@ cmd_upgrade(){
 
     if [ "$mode" = "check" ]; then rm -f "$tmp"; return 10; fi
     if [ "$mode" != "yes" ]; then
-        local a
-        read -r -p "升级到 $new？(YES) " a
-        [ "$a" = "YES" ] || { rm -f "$tmp"; die "已取消"; }
+        confirm_yes "升级到 $new？(YES/y) " || { rm -f "$tmp"; die "已取消"; }
     fi
 
     info "升级前诊断环境（不改任何东西）..."
@@ -1924,12 +1929,14 @@ cmd_menu(){
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-    case "${1:-menu}" in
+    # 面向用户的输入一律不区分大小写：命令、子命令、开关与确认词统一转小写再匹配
+    cmd=$(norm_user "${1:-menu}")
+    case "$cmd" in
         repair|fix)   cmd_repair ;;
         install)      cmd_install ;;
         uninstall)    cmd_uninstall "${@:2}" ;;
         user)
-            case "${2:-}" in
+            case "$(norm_user "${2:-}")" in
                 add)           cmd_user_add "${3:-}" ;;
                 list|ls)       cmd_user_list ;;
                 rm|remove|del) cmd_user_rm "${3:-}" ;;
@@ -1938,7 +1945,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
                 *) die "未知子命令：user ${2}（可用：add / list / rm / qr）" ;;
             esac ;;
         upgrade)
-            case "${2:-ask}" in
+            case "$(norm_user "${2:-ask}")" in
                 --check|check) cmd_upgrade check ;;
                 --yes|-y)      cmd_upgrade yes ;;
                 *)             cmd_upgrade ask ;;
@@ -1949,7 +1956,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         qr)           cmd_qr "${2:-client}" ;;
         list)         cmd_user_list ;;
         check|doctor)
-            case "${2:-}" in
+            case "$(norm_user "${2:-}")" in
                 --json|json) cmd_check_json ;;
                 *)           cmd_check ;;
             esac ;;

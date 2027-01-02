@@ -1543,10 +1543,74 @@ t_uninstall_purge_backups(){
     mkdir -p "$WG_BACKUPS"; touch "$WG_BACKUPS/old.tar.gz"
     export WG_PROFILE_DIR="$T/profile.d" WG_DNSMASQ_DIR="$T/dnsmasq.d" WG_MODULES_DIR="$T/modules-load.d"
     local out rc
-    out=$(printf 'YES\n' | (cmd_uninstall --purge) 2>&1); rc=$?
-    assert_rc "$rc" 0 "uninstall --purge 应成功"
+    out=$(printf 'YES\n' | (cmd_uninstall --PURGE) 2>&1); rc=$?
+    assert_rc "$rc" 0 "uninstall --PURGE 应成功（开关不区分大小写）"
     [ -d "$WG_BACKUPS" ] && { echo "    x --purge 应删除备份目录"; T_FAIL=1; }
     assert_contains "$out" "备份也已删除" "要说明备份已删"
+}
+
+t_confirm_yes_variants(){
+    load
+    local v rc
+    for v in y Y yes YES YeS " yes " $'y\r'; do
+        printf '%s\n' "$v" | (confirm_yes "ok? ") >/dev/null 2>&1; rc=$?
+        assert_rc "$rc" 0 "确认词 [$v] 应算同意"
+    done
+    for v in n N no NO "" "yep" "1" "是"; do
+        printf '%s\n' "$v" | (confirm_yes "ok? ") >/dev/null 2>&1; rc=$?
+        assert_rc "$rc" 1 "确认词 [$v] 应视为取消"
+    done
+    # 没有输入（EOF）也必须取消，不能当成同意
+    (confirm_yes "ok? ") </dev/null >/dev/null 2>&1; rc=$?
+    assert_rc "$rc" 1 "没有输入时必须视为取消"
+}
+
+t_install_uninstall_confirm_short(){
+    load
+    local out rc
+    out=$( (printf 'y\n' | cmd_install) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "install 输入小写 y 应通过确认"
+    assert_file "${WG_CONF_DIR}/wg0.conf" "install 应完成初始化"
+    out=$( (printf 'N\n' | cmd_install) 2>&1 ); rc=$?
+    assert_rc "$rc" 1 "install 输入 N 应取消"
+    out=$( (printf 'Y\n' | cmd_uninstall) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "uninstall 输入大写 Y 应通过确认"
+    assert_no_file "${WG_CONF_DIR}/wg0.conf" "uninstall 应清掉配置"
+}
+
+t_upgrade_accepts_short_yes(){
+    load
+    seed_server_conf
+    seed_healthy_firewall
+    cp "$SCRIPT" "$WG_BIN_DIR/wg-relay"
+    FAKE_REMOTE=$(fake_remote 9.9 0); export FAKE_REMOTE
+    local out rc
+    out=$( (printf 'y\n' | cmd_upgrade ask) 2>&1 ); rc=$?
+    assert_rc "$rc" 0 "升级交互确认输入 y 应通过"
+    assert_contains "$(cat "$WG_BIN_DIR/wg-relay" 2>/dev/null)" 'WG_VERSION="9.9"' "应完成升级"
+    # 大写命令 + 大写开关：UPGRADE --CHECK 应被识别，退出码 10
+    out=$( (bash "$SCRIPT" UPGRADE --CHECK) 2>&1 ); rc=$?
+    assert_rc "$rc" 10 "大写 UPGRADE --CHECK 应返回 10（有更新）"
+}
+
+t_cli_case_insensitive(){
+    load
+    seed_server_conf
+    local out rc
+    out=$(bash "$SCRIPT" VERSION 2>&1)
+    assert_contains "$out" "$CUR_VER" "大写 VERSION 应可用"
+    out=$(bash "$SCRIPT" Help 2>&1)
+    assert_contains "$out" "check" "混合大小写 Help 应可用"
+    out=$(bash "$SCRIPT" user ADD Phone 2>&1); rc=$?
+    assert_rc "$rc" 0 "user ADD 大写子命令应可用"
+    assert_file "${WG_CONF_DIR}/phone.conf" "用户仍按小写保存"
+    out=$(bash "$SCRIPT" USER List 2>&1)
+    assert_contains "$out" "phone" "USER List 应可用"
+    out=$(bash "$SCRIPT" user RM PHONE 2>&1); rc=$?
+    assert_rc "$rc" 0 "user RM 大写子命令应可用"
+    assert_no_file "${WG_CONF_DIR}/phone.conf" "用户应删除"
+    out=$(bash "$SCRIPT" CHECK --JSON 2>/dev/null | tail -n 1)
+    assert_contains "$out" '"version"' "CHECK --JSON 大写开关应可用"
 }
 
 # ---------------------------------------------------------------- 运行
@@ -1578,7 +1642,9 @@ ALL=(t_syntax t_p0_1_missing_iptables t_p0_2_install_runs_sysctl
      t_check_flags_persist_rate_drift
      t_user_group_cli t_user_case_insensitive t_user_legacy_mixedcase t_user_group_usage
      t_firewalld_opens_port t_check_firewalld_port
-     t_uninstall_cleans_up t_uninstall_purge_backups)
+     t_uninstall_cleans_up t_uninstall_purge_backups
+     t_confirm_yes_variants t_install_uninstall_confirm_short
+     t_upgrade_accepts_short_yes t_cli_case_insensitive)
 
 echo "AI-Wireguard 测试套件  (bash $BASH_VERSION)"
 echo "脚本：$SCRIPT"

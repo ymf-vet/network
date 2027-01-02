@@ -21,8 +21,8 @@ wg-relay menu  交互菜单
 
 | 文件 | 说明 |
 |---|---|
-| `wg_relay.sh` | 全部功能，1963 行（有效代码 1605、空行 140、注释 218），幂等 |
-| `tests/run.sh` | 可复现测试，81 个用例，不需要 root、不需要真实 iptables |
+| `wg_relay.sh` | 全部功能，1970 行（有效代码 1609、空行 141、注释 220），幂等 |
+| `tests/run.sh` | 可复现测试，85 个用例，不需要 root、不需要真实 iptables |
 | `tests/server-selftest.sh` | 服务器自检：在真实服务器上走一遍 batch 逻辑（临时配置、自动恢复），全过再批量生成真实配置 |
 | `README.md` | 本文件（怎么用，中文） |
 | `README.en.md` | 英文说明 |
@@ -35,6 +35,7 @@ wg-relay menu  交互菜单
 用户管理收成 `user add / list / rm / qr` 一组，**用户名不区分大小写**；
 firewalld 在跑时 `repair` 自动放行中继端口，`check` 未放行直接判 FAIL；
 新增 `uninstall` 子命令（先备份、只删本脚本加的规则、默认保留备份）。
+同时把**所有面向用户的输入**统一为不区分大小写：命令、子命令、开关，以及确认词（`y`/`yes` 同意，`n`/`no`/回车取消）。
 
 **0.3.6 修了什么**：一句话概括是"**社区文档里属于脚本空白点的进代码，属于环境取舍的留在文档**"。
 明细见下方「0.3.6 修了什么」。
@@ -146,8 +147,8 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 | `wg-relay repair` | 修复。幂等，可反复跑，不动密钥和端口 |
 | `wg-relay upgrade` | **自升级**。有更新先诊断环境，健康才升，否则一行代码都不改 |
 | `wg-relay upgrade --check` | 只检查不升级，有可用更新时退出码 10 |
-| `wg-relay install` | 重装。**会换密钥和端口**，需输入 YES 确认 |
-| `wg-relay uninstall` | 卸载。需输入 YES 确认；先自动备份，只删本脚本加的防火墙规则，**默认保留配置备份**（含私钥） |
+| `wg-relay install` | 重装。**会换密钥和端口**，确认提示输入 `YES` 或 `y`（不区分大小写） |
+| `wg-relay uninstall` | 卸载。确认提示输入 `YES` 或 `y`；先自动备份，只删本脚本加的防火墙规则，**默认保留配置备份**（含私钥） |
 | `wg-relay uninstall --purge` | 同上，并连备份目录一起删除 |
 | `wg-relay user add NAME` | 添加用户，自动分配 IP，打印配置和二维码。**用户名不区分大小写**，统一按小写保存 |
 | `wg-relay user list` | 列出所有客户端 + 在线 peer |
@@ -163,6 +164,10 @@ ssh root@<服务器IP> "chmod 755 /usr/local/bin/wg-relay && wg-relay repair"
 
 > 0.3.6 起用户管理是 `user` 一组：`user add` / `user list` / `user rm` / `user qr`。
 > 旧的 `add` / `list` / `rm` / `qr` 仍可用，是兼容别名，等价于对应的 `user` 子命令。
+>
+> **面向用户的输入一律不区分大小写**：命令与子命令（`REPAIR`、`User Add`）、开关
+> （`--JSON`、`--REUSE`、`--PURGE`、`--CHECK`、`--YES`）都忽略大小写；确认提示接受
+> `y` / `Y` / `yes` / `YES` / `Yes` 为同意，`n` / `no` / 回车 / 无输入一律取消。
 
 `status` 给的是原始状态（脱敏示例），密钥、端口、内网地址都已隐去——
 字段结构和权限位仍然可读，方便你看懂该关注哪几行：
@@ -297,12 +302,13 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 来源是一份外部社区文档《wg-relay 安装 / 卸载 / 优化建议》（2027-01，基于 0.3.5 build 2026-12-26）。
 处理原则和之前一致：**属于脚本空白点的进代码，属于环境取舍的留在文档**。
 
-### 进代码的三件事
+### 进代码的部分
 
 | 项 | 之前 | 现在 |
 |---|---|---|
 | firewalld 端口是脚本空白点 | 脚本只写 iptables；firewalld 在跑时端口没放行，服务端 `check` 全绿、客户端却一个包都进不来；`check` 也只报"firewalld 在运行" | `repair`/`install` 检测到 firewalld 在跑就自动 `--add-port`（运行时 + `--permanent`，幂等）；`check` 端口没放行直接判 **FAIL** 并指路 `repair`，已放行给 OK；"reload 会清空 iptables"的 WARN 保留 |
 | 用户管理散落 + 大小写敏感 | `add`/`list`/`rm`/`qr` 四个平级命令；`Phone` 与 `phone` 能建出两个用户，在大小写不敏感的文件系统上还会互相覆盖 | 收成 `user add / list / rm / qr` 一组（旧命令保留为兼容别名）；**用户名不区分大小写**：新用户统一按小写保存，查找/删除/二维码忽略大小写，兼容升级前用大写建的老用户（`Phone.conf` 能被 `user rm phone` 找到）；`batch` 前缀同样规范化并校验字符集 |
+| 确认词与命令大小写敏感 | `install`/`uninstall`/`upgrade` 只认全大写 `YES`；`REPAIR`、`User Add`、`--JSON` 这类写法不认 | 统一 `confirm_yes`：`y`/`Y`/`yes`/`YES`/`Yes` 都算同意（可带空白），`n`/`no`/回车/无输入一律取消；顶层命令、`user` 子命令与 `--json`/`--reuse`/`--purge`/`--check`/`--yes` 开关全部转小写后匹配 |
 | 没有卸载子命令 | 只能照社区文档手工逐项删；那份清单先 `rm -rf /etc/wireguard` 再读端口（必然取空）、`rm -rf /root/wg-backups`（会误删手工备份）、`iptables -F`（清空整张表） | 新增 `wg-relay uninstall`：先取端口再删配置、先自动备份、停服务删单元、只删本脚本加的 iptables 规则并把 `FORWARD` 恢复 `ACCEPT`、firewalld 移除端口、默认**保留**备份（`--purge` 才删）、不自动卸软件包（只给命令） |
 
 ### 没进代码的（以及为什么）
@@ -315,13 +321,13 @@ ExecStart=/usr/local/bin/wg-relay upgrade --check
 - **社区文档里双向 UDP 探测的方法学问题**（服务端 `PONG` 从随机源端口发回，对称 NAT 下会被丢，
   可能误判"回程不通"）：属于文档表述，不进脚本。
 
-**行数**：1963 行（有效代码 1605 / 空行 140 / 注释 218），比 0.3.5 增 140 行。
-`uninstall` 与 firewalld 端口闭环各约 60/30 行，用户组与大小写约 30 行，其余是测试与文档配套。
+**行数**：1970 行（有效代码 1609 / 空行 141 / 注释 220），比 0.3.5 增 147 行。
+`uninstall` 与 firewalld 端口闭环各约 60/30 行，用户组、大小写与确认词约 35 行，其余是测试与文档配套。
 ROADMAP 的"有效代码软上限"随之从 1500 调到 1700，理由与"下次再涨先考虑外部脚本"的约束见 ROADMAP。
 
 ### 真机验证状态
 
-0.3.6 的改动只在 mock 套件（81 个用例，全过）里验证过；**尚未上传到实机**。
+0.3.6 的改动只在 mock 套件（85 个用例，全过）里验证过；**尚未上传到实机**。
 下次 `ssh vps113` 时可先跑 `firewall-cmd --list-ports` 对照 `check` 的新判定，
 确认 12-21 重装后的端口是否真的放行过——这是 0.3.6 最值得在真机上核对的一条。
 
@@ -393,7 +399,7 @@ ROADMAP 的"有效代码软上限"随之从 1500 调到 1700，理由与"下次�
 **真实 iptables** 并把系统 INPUT 限速规则改成测试端口，也就是**测试污染了生产防火墙**。
 
 修法是 `hide_has()`：让"命令不存在"成为测试自己声明的事实，而不是环境偶然。
-这批用例（0.3.2 时 60 个，0.3.5 起 70 个，12-19 反馈回流后 73 个，0.3.6 起 81 个）在任何机器上跑都不会碰真实系统。
+这批用例（0.3.2 时 60 个，0.3.5 起 70 个，12-19 反馈回流后 73 个，0.3.6 起 85 个）在任何机器上跑都不会碰真实系统。
 
 ### 体检增强
 
@@ -670,7 +676,7 @@ wg-relay repair                                         # 重建限速规则并�
 ## 测试
 
 ```bash
-bash tests/run.sh          # 81 个用例
+bash tests/run.sh          # 85 个用例
 bash tests/run.sh P1       # 只跑名字里含 P1 的
 ```
 
