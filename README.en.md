@@ -348,8 +348,9 @@ public-key-only and fail2ban are already in place on that server).
 
 Line count: 1991 lines (1627 code / 142 blank / 222 comment), +168 over 0.3.5; the
 effective-code soft cap in ROADMAP is raised from 1500 to 1700 with the rationale there.
-Verified with the 85-case mock suite locally and on a Debian 13 (trixie) aarch64
-board (85/85), plus a live Rocky Linux 8.10 server acceptance: `check` reports
+Verified with the 86-case mock suite locally and on a Debian 13 (trixie) aarch64
+board (86/86, including the 8-item main menu + user-management submenu), plus a
+live Rocky Linux 8.10 server acceptance: `check` reports
 firewalld port opened, repair exits 0, core functions OK.
 
 ## What 0.3.5 Fixed

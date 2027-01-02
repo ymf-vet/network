@@ -334,7 +334,7 @@ ROADMAP 的"有效代码软上限"随之从 1500 调到 1700，理由与"下次�
 | 机器 | 系统 | 结果 |
 |---|---|---|
 | 公网 VPS 中继（重装后） | Rocky Linux **8.10** + firewalld | `repair` 幂等通过；`check` 新判定生效（firewalld 放行中继 UDP 端口判 **OK**）；85 用例 mock 套件全过 |
-| OrangePi Zero 3W 开发板 | Armbian trixie（**Debian 13**）aarch64，内核 6.6 | 全新机器 `repair` 一次通过（自动补装 qrencode、iptables-persistent）；`check` 0 WARN 0 FAIL；`user add DevBoard`/`rm devboard` 大小写全流程真机验证；`uninstall` 真机验证（备份保留、规则清干净、FORWARD 恢复 ACCEPT、Tailscale 的 ts-forward 链未误伤）；85 用例全过 |
+| OrangePi Zero 3W 开发板 | Armbian trixie（**Debian 13**）aarch64，内核 6.6 | 全新机器 `repair` 一次通过（自动补装 qrencode、iptables-persistent）；`check` 0 WARN 0 FAIL；`user add DevBoard`/`rm devboard` 大小写全流程真机验证；`uninstall` 真机验证（备份保留、规则清干净、FORWARD 恢复 ACCEPT、Tailscale 的 ts-forward 链未误伤）；最终版（主菜单 8 项 + 用户管理二级菜单）菜单内增删改查码真机通过，**86 用例全过** |
 
 **Debian 13 首次实机验证通过**（此前最新只实测到 Debian 11 / Rocky 8.4）。
 
