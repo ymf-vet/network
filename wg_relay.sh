@@ -1909,6 +1909,7 @@ cmd_menu(){
         echo " 8) 查看原始状态"
         echo " 9) 检查更新（有更新先诊断再升级）"
         echo "10) 批量生成配置（打包成 zip）"
+        echo "11) 卸载本中继（危险，需输入 YES 确认）"
         echo " 0) 退出"
         read -r -p "请选择: " n
         case "$n" in
@@ -1926,6 +1927,7 @@ cmd_menu(){
                 read -r -p "生成多少个 [100]: " bn
                 read -r -p "起始编号 [100]: " bs
                 cmd_batch "${bn:-100}" "${bs:-100}" ;;
+            11) cmd_uninstall ;;
             0) exit 0 ;;
             *) echo "无效选择" ;;
         esac

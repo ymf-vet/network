@@ -528,7 +528,7 @@ t_help_exit_zero(){
 
 t_menu_order(){
     # 菜单曾把 10) 插在 6) 与 7) 之间，显示成 1..6,10,7,8,9,0。
-    # 断言菜单编号严格按 1,2,...,10,0 出现。
+    # 断言菜单编号严格按 1,2,...,11,0 出现（11 是 0.3.6 加入的卸载入口）。
     local out seq line t num
     out=$(printf '0\n' | bash -c 'source "$1" >/dev/null 2>&1; cmd_menu' _ "$SCRIPT" 2>&1)
     seq=""
@@ -538,7 +538,7 @@ t_menu_order(){
         [ -n "$num" ] || continue
         seq="$seq$num "
     done < <(printf '%s\n' "$out")
-    assert_eq "$seq" "1 2 3 4 5 6 7 8 9 10 0 " "菜单编号必须按 1..10 顺序，0 收尾"
+    assert_eq "$seq" "1 2 3 4 5 6 7 8 9 10 11 0 " "菜单编号必须按 1..11 顺序，0 收尾"
 }
 
 t_port_change_cleanup(){
